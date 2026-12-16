@@ -298,7 +298,9 @@ impl Cpu {
     /// stall cycles when busy, and `0` stall cycles when `t_ex >= busy_until`.
     #[inline(always)]
     pub(crate) fn stall_for_gte(&self, fetch_cycles: u64) -> u64 {
-        let t_ex = self.cycle_count.saturating_add(fetch_cycles.saturating_sub(1));
+        let t_ex = self
+            .cycle_count
+            .saturating_add(fetch_cycles.saturating_sub(1));
         if t_ex < self.gte_busy_until {
             (self.gte_busy_until - t_ex) + 1
         } else {

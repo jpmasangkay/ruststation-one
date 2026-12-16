@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/psx-core",
     "crates/psx-cli",
+    "crates/psx-app-desktop",
 ]
 
 [workspace.package]

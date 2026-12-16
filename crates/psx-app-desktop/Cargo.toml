@@ -1,0 +1,12 @@
+[package]
+name = "psx-app-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+psx-core.workspace = true
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "0.4"
+wgpu = "25"
+winit = "0.30"

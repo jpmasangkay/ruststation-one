@@ -1,10 +1,11 @@
 use crate::bus::{Bus, GpuBackend, NullGpu, RAM_BYTES};
 use crate::cpu::Cpu;
 use crate::exe::{BIOS_SHELL_ENTRY_PC, PsxExe};
+use crate::gpu::{DisplayInfo, SoftwareGpu};
 use crate::scheduler::{
-    EventKind, EventScheduler, MAX_CPU_SLICE_CYCLES, NTSC_CYCLES_PER_FRAME,
-    NTSC_CYCLES_PER_SCANLINE, ScheduledEvent,
+    EventKind, EventScheduler, MAX_CPU_SLICE_CYCLES, NTSC_CYCLES_PER_FRAME, ScheduledEvent,
 };
+use crate::sio0::PadState;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -106,20 +107,29 @@ pub enum StepStopReason {
     MaxCyclesReached,
 }
 
-pub struct System<G: GpuBackend = NullGpu> {
+pub struct System<G: GpuBackend = SoftwareGpu> {
     pub cpu: Cpu,
     pub bus: Bus<G>,
     pub scheduler: EventScheduler,
-    scanline: u16,
+    frame_count: u64,
     pending_exe: Option<PsxExe>,
     exe_args: Vec<String>,
     exe_sideloaded: bool,
     trace: TraceRingBuffer,
 }
 
-impl System<NullGpu> {
+impl System<SoftwareGpu> {
+    /// Creates a Phase 2 PlayStation 1 system backed by the bit-exact 1x `SoftwareGpu`.
     #[must_use]
     pub fn new_headless() -> Self {
+        Self::new(SoftwareGpu::new())
+    }
+}
+
+impl System<NullGpu> {
+    /// Creates a lightweight CPU/GTE-only system using `NullGpu` (no 1 MB VRAM allocation).
+    #[must_use]
+    pub fn new_null() -> Self {
         Self::new(NullGpu::new())
     }
 }
@@ -127,18 +137,51 @@ impl System<NullGpu> {
 impl<G: GpuBackend> System<G> {
     #[must_use]
     pub fn new(gpu: G) -> Self {
+        let mut bus = Bus::new(gpu);
         let mut scheduler = EventScheduler::new();
-        scheduler.schedule(NTSC_CYCLES_PER_SCANLINE, EventKind::GpuScanline);
+        let first_hblank = bus.gpu.next_hblank_start_cycles();
+        scheduler.schedule(first_hblank, EventKind::GpuHblankStart);
         Self {
             cpu: Cpu::new_reset(),
-            bus: Bus::new(gpu),
+            bus,
             scheduler,
-            scanline: 0,
+            frame_count: 0,
             pending_exe: None,
             exe_args: Vec::new(),
             exe_sideloaded: false,
             trace: TraceRingBuffer::with_capacity(0),
         }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn frame_count(&self) -> u64 {
+        self.frame_count
+    }
+
+    /// Updates Controller Port 1 (`SIO0`) button state from the host frontend.
+    #[inline(always)]
+    pub fn set_pad_state(&mut self, pad: PadState) {
+        self.bus.set_pad_state(pad);
+    }
+
+    /// Returns current active display metadata (resolution, PAR, NTSC/PAL, 15/24-bit).
+    #[inline]
+    #[must_use]
+    pub fn display_info(&self) -> DisplayInfo {
+        self.bus.gpu.display_info()
+    }
+
+    /// Renders the active display scanout into `out` (`RGBA8`) and returns its `DisplayInfo`.
+    #[inline]
+    pub fn render_display_rgba8(&self, out: &mut [u8]) -> DisplayInfo {
+        self.bus.gpu.render_display_rgba8(out)
+    }
+
+    /// Renders full `1024x512` 15-bit VRAM into `out` (`RGBA8`).
+    #[inline]
+    pub fn render_vram_rgba8(&self, out: &mut [u8]) {
+        self.bus.gpu.render_vram_rgba8(out);
     }
 
     /// Enables or resizes the fixed-capacity instruction trace ring buffer.
@@ -156,9 +199,10 @@ impl<G: GpuBackend> System<G> {
         self.bus.load_bios(bios_bytes)?;
         self.cpu = Cpu::new_reset();
         self.scheduler = EventScheduler::new();
+        let first_hblank = self.bus.gpu.next_hblank_start_cycles();
         self.scheduler
-            .schedule(NTSC_CYCLES_PER_SCANLINE, EventKind::GpuScanline);
-        self.scanline = 0;
+            .schedule(first_hblank, EventKind::GpuHblankStart);
+        self.frame_count = 0;
         self.exe_sideloaded = false;
         Ok(())
     }
@@ -256,10 +300,53 @@ impl<G: GpuBackend> System<G> {
         self.exe_sideloaded
     }
 
-    /// Steps one NTSC frame (`565,048` cycles) without TTY capture.
+    /// Steps one video frame (`frame_count += 1`) without TTY capture.
     pub fn step_frame(&mut self) {
-        let target = self.scheduler.now().saturating_add(NTSC_CYCLES_PER_FRAME);
-        let _ = self.run_until_cycle(target, false, &mut ());
+        self.step_frame_with_tty(&mut ());
+    }
+
+    /// Steps exactly one GPU video frame (capped at `2 * NTSC_CYCLES_PER_FRAME` safety bound).
+    pub fn step_frame_with_tty<T: TtySink>(&mut self, tty: &mut T) {
+        let target_frame = self.frame_count.saturating_add(1);
+        let safety_limit = self
+            .scheduler
+            .now()
+            .saturating_add(NTSC_CYCLES_PER_FRAME.saturating_mul(2));
+        while self.frame_count < target_frame && self.scheduler.now() < safety_limit {
+            let next_ev = self.scheduler.next_event_cycle().min(safety_limit);
+            let slice_end = next_ev.max(self.scheduler.now().saturating_add(1));
+            let _ = self.run_until_cycle(slice_end, false, tty);
+        }
+    }
+
+    /// Syncs any newly requested hardware scheduler events (SIO0 IRQ7, DMA2 slices, Timer targets).
+    #[cold]
+    fn sync_bus_scheduler_requests(&mut self) {
+        self.bus.clear_sched_sync_pending();
+        if let Some(delay) = self.bus.take_sio0_irq_delay() {
+            self.scheduler.schedule(delay, EventKind::Sio0AckIrq);
+        }
+        if let Some(delay) = self.bus.take_dma_resume_delay() {
+            self.scheduler.schedule(delay, EventKind::DmaSliceResume);
+        }
+        if self.bus.timers.any_schedule_dirty() {
+            let dot_div = self.bus.gpu.dotclock_divider();
+            let is_pal = self.bus.gpu.is_pal();
+            const KINDS: [EventKind; 3] = [
+                EventKind::Timer0Target,
+                EventKind::Timer1Target,
+                EventKind::Timer2Target,
+            ];
+            for (idx, &kind) in KINDS.iter().enumerate() {
+                if self.bus.timers.take_schedule_dirty(idx) {
+                    if let Some(delta) = self.bus.timers.next_irq_delta(idx, dot_div, is_pal) {
+                        self.scheduler.schedule(delta, kind);
+                    } else {
+                        self.scheduler.cancel(kind);
+                    }
+                }
+            }
+        }
     }
 
     /// Runs deterministically until `max_cycle` (or `0x8003_0000` shell entry if `stop_at_shell` is set).
@@ -305,8 +392,8 @@ impl<G: GpuBackend> System<G> {
                 let elapsed = self.cpu.step_instruction(&mut self.bus);
                 self.scheduler.advance(elapsed);
 
-                if self.bus.take_sio0_irq_request() {
-                    self.scheduler.schedule(300, EventKind::Sio0AckIrq);
+                if self.bus.has_sched_sync_pending() {
+                    self.sync_bus_scheduler_requests();
                 }
 
                 if trace_enabled {
@@ -339,18 +426,27 @@ impl<G: GpuBackend> System<G> {
     }
 
     fn dispatch_event(&mut self, ev: ScheduledEvent) {
+        let now = self.scheduler.now();
         match ev.kind {
-            EventKind::GpuScanline => {
-                self.scanline += 1;
-                if self.scanline == 240 {
-                    // Enter VBlank: edge-latch IRQ0 and toggle interlace field bit 31
-                    self.bus.latch_irq(0);
-                    self.bus.gpu.toggle_interlace_field();
-                } else if self.scanline >= 263 {
-                    self.scanline = 0;
+            EventKind::GpuHblankStart => {
+                let _ = self.bus.on_hblank_start(now);
+                let hblank_len = self.bus.gpu.next_hblank_end_cycles();
+                self.scheduler.schedule(hblank_len, EventKind::GpuScanline);
+                if self.bus.has_sched_sync_pending() {
+                    self.sync_bus_scheduler_requests();
                 }
+            }
+            EventKind::GpuScanline => {
+                let edges = self.bus.on_scanline_end(now);
+                if edges.frame_complete {
+                    self.frame_count = self.frame_count.saturating_add(1);
+                }
+                let next_visible = self.bus.gpu.next_hblank_start_cycles();
                 self.scheduler
-                    .schedule(NTSC_CYCLES_PER_SCANLINE, EventKind::GpuScanline);
+                    .schedule(next_visible, EventKind::GpuHblankStart);
+                if self.bus.has_sched_sync_pending() {
+                    self.sync_bus_scheduler_requests();
+                }
             }
             EventKind::VblankEdge => {
                 self.bus.latch_irq(0);
@@ -359,7 +455,27 @@ impl<G: GpuBackend> System<G> {
                     .schedule(NTSC_CYCLES_PER_FRAME, EventKind::VblankEdge);
             }
             EventKind::Sio0AckIrq => {
-                self.bus.latch_irq(7);
+                self.bus.on_sio0_ack_irq(now);
+            }
+            EventKind::Timer0Target => {
+                if let Some(delta) = self.bus.on_timer_event(0, now) {
+                    self.scheduler.schedule(delta, EventKind::Timer0Target);
+                }
+            }
+            EventKind::Timer1Target => {
+                if let Some(delta) = self.bus.on_timer_event(1, now) {
+                    self.scheduler.schedule(delta, EventKind::Timer1Target);
+                }
+            }
+            EventKind::Timer2Target => {
+                if let Some(delta) = self.bus.on_timer_event(2, now) {
+                    self.scheduler.schedule(delta, EventKind::Timer2Target);
+                }
+            }
+            EventKind::DmaSliceResume => {
+                if let Some(delay) = self.bus.step_dma_slice() {
+                    self.scheduler.schedule(delay, EventKind::DmaSliceResume);
+                }
             }
             _ => {}
         }

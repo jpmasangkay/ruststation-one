@@ -1,8 +1,11 @@
-use psx_core::{PsxExe, System, TtySink, pad_buttons};
+use psx_core::{
+    DisplayDepth, DisplayStandard, PadState, PsxExe, StepStopReason, System, TtySink, VRAM_HEIGHT,
+    VRAM_PIXELS, VRAM_WIDTH, crc32_bytes, pad_buttons,
+};
 use std::env;
-use std::fs;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const DEFAULT_MAX_CYCLES: u64 = 250_000_000;
@@ -70,6 +73,9 @@ struct CliConfig {
     show_tty: bool,
     trace_len: usize,
     max_cycles: u64,
+    frames: Option<u64>,
+    dump_frame: Option<PathBuf>,
+    dump_vram: Option<PathBuf>,
     stop_at_shell: bool,
     pad_events: Vec<PadEvent>,
 }
@@ -82,6 +88,9 @@ impl CliConfig {
         let mut show_tty = false;
         let mut trace_len = 0usize;
         let mut max_cycles = DEFAULT_MAX_CYCLES;
+        let mut frames = None;
+        let mut dump_frame = None;
+        let mut dump_vram = None;
         let mut stop_at_shell = false;
         let mut pad_events = Vec::new();
 
@@ -113,6 +122,21 @@ impl CliConfig {
                         .parse::<u64>()
                         .map_err(|_| format!("invalid --max-cycles value: {val}"))?;
                 }
+                "--frames" => {
+                    let val = args.next().ok_or("--frames requires a frame count")?;
+                    let n = val
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --frames value: {val}"))?;
+                    frames = Some(n);
+                }
+                "--dump-frame" => {
+                    let val = args.next().ok_or("--dump-frame requires a PNG file path")?;
+                    dump_frame = Some(PathBuf::from(val));
+                }
+                "--dump-vram" => {
+                    let val = args.next().ok_or("--dump-vram requires a PNG file path")?;
+                    dump_vram = Some(PathBuf::from(val));
+                }
                 "--stop-at-shell" => stop_at_shell = true,
                 "--pad" => {
                     let val = args
@@ -142,6 +166,9 @@ impl CliConfig {
             show_tty,
             trace_len,
             max_cycles,
+            frames,
+            dump_frame,
+            dump_vram,
             stop_at_shell,
             pad_events,
         })
@@ -150,7 +177,7 @@ impl CliConfig {
 
 fn print_usage() {
     println!(
-        "psx-cli — Headless PlayStation 1 Phase 1 Runner & Hardware Test Harness\n\n\
+        "psx-cli — Headless PlayStation 1 Runner, Frame Dumper & Hardware Test Harness\n\n\
          USAGE:\n  \
            psx-cli [OPTIONS]\n\n\
          OPTIONS:\n  \
@@ -159,7 +186,10 @@ fn print_usage() {
            --exe-arg <str>             Pass a PS-X loader argv string via Scratchpad 0x1F800000 (repeatable)\n  \
            --tty                       Stream guest BIOS/DUART TTY output live to stdout\n  \
            --trace <n>                 Record and dump the last <n> instructions on exit\n  \
+           --frames <n>                Run for exactly <n> GPU frames before halting/dumping\n  \
            --max-cycles <n>            Maximum 33.8688 MHz cycles (0 = unbounded, default: {DEFAULT_MAX_CYCLES})\n  \
+           --dump-frame <path.png>     Save active display framebuffer scanout as a PNG image\n  \
+           --dump-vram <path.png>      Save full 1024x512 15-bit VRAM contents as a PNG image\n  \
            --stop-at-shell             Halt cleanly when BIOS reaches shell entry (0x80030000)\n  \
            --pad <btn>@<start>:<end>   Hold Digital Pad button(s) across cycle window (repeatable)\n  \
            -h, --help                  Show this help message"
@@ -179,6 +209,42 @@ impl TtySink for StdoutTtySink {
         let _ = out.write_all(&[byte]);
         let _ = out.flush();
     }
+}
+
+fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    }
+    let file = File::create(path)
+        .map_err(|e| format!("failed to create PNG `{}`: {e}", path.display()))?;
+    let w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("failed to write PNG header `{}`: {e}", path.display()))?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|e| format!("failed to encode PNG data `{}`: {e}", path.display()))?;
+    Ok(())
+}
+
+fn active_pad_mask(events: &[PadEvent], now: u64, limit: u64) -> (u16, u64) {
+    let mut mask = 0u16;
+    let mut next_edge = limit.min(now.saturating_add(PAD_CHUNK_CYCLES));
+    for ev in events {
+        if now >= ev.start_cycle && now < ev.end_cycle {
+            mask |= ev.mask;
+            next_edge = next_edge.min(ev.end_cycle);
+        } else if now < ev.start_cycle {
+            next_edge = next_edge.min(ev.start_cycle);
+        }
+    }
+    (mask, next_edge)
 }
 
 fn dump_trace(sys: &System) {
@@ -232,35 +298,50 @@ fn run(cfg: CliConfig) -> Result<(), String> {
     let mut tty_sink = StdoutTtySink {
         enabled: cfg.show_tty,
     };
-    let cycle_limit = if cfg.max_cycles == 0 {
-        u64::MAX
-    } else {
-        cfg.max_cycles
-    };
 
-    let stop_reason = if cfg.pad_events.is_empty() {
-        sys.run_until_cycle(cycle_limit, cfg.stop_at_shell, &mut tty_sink)
-    } else {
-        let mut reason = psx_core::system::StepStopReason::MaxCyclesReached;
-        while sys.scheduler.now() < cycle_limit {
-            let now = sys.scheduler.now();
-            let mut active_mask = 0u16;
-            let mut next_edge = cycle_limit.min(now.saturating_add(PAD_CHUNK_CYCLES));
-            for ev in &cfg.pad_events {
-                if now >= ev.start_cycle && now < ev.end_cycle {
-                    active_mask |= ev.mask;
-                    next_edge = next_edge.min(ev.end_cycle);
-                } else if now < ev.start_cycle {
-                    next_edge = next_edge.min(ev.start_cycle);
-                }
+    let stop_reason = if let Some(target_frames) = cfg.frames {
+        let mut reason = StepStopReason::CompletedSlice;
+        while sys.frame_count() < target_frames {
+            if !cfg.pad_events.is_empty() {
+                let now = sys.scheduler.now();
+                let (mask, _) = active_pad_mask(&cfg.pad_events, now, u64::MAX);
+                sys.set_pad_state(PadState::from_bits(mask));
             }
-            sys.bus.set_pad_buttons(active_mask);
-            reason = sys.run_until_cycle(next_edge, cfg.stop_at_shell, &mut tty_sink);
-            if reason == psx_core::system::StepStopReason::ReachedShell {
-                break;
+            if cfg.stop_at_shell {
+                let next_cycle = sys
+                    .scheduler
+                    .next_event_cycle()
+                    .max(sys.scheduler.now().saturating_add(1));
+                reason = sys.run_until_cycle(next_cycle, true, &mut tty_sink);
+                if reason == StepStopReason::ReachedShell {
+                    break;
+                }
+            } else {
+                sys.step_frame_with_tty(&mut tty_sink);
             }
         }
         reason
+    } else {
+        let cycle_limit = if cfg.max_cycles == 0 {
+            u64::MAX
+        } else {
+            cfg.max_cycles
+        };
+        if cfg.pad_events.is_empty() {
+            sys.run_until_cycle(cycle_limit, cfg.stop_at_shell, &mut tty_sink)
+        } else {
+            let mut reason = StepStopReason::MaxCyclesReached;
+            while sys.scheduler.now() < cycle_limit {
+                let now = sys.scheduler.now();
+                let (active_mask, next_edge) = active_pad_mask(&cfg.pad_events, now, cycle_limit);
+                sys.set_pad_state(PadState::from_bits(active_mask));
+                reason = sys.run_until_cycle(next_edge, cfg.stop_at_shell, &mut tty_sink);
+                if reason == StepStopReason::ReachedShell {
+                    break;
+                }
+            }
+            reason
+        }
     };
 
     let _ = io::stdout().flush();
@@ -269,11 +350,49 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         dump_trace(&sys);
     }
 
+    // Always scan out active display for deterministic CRC32 reporting (and optional PNG dump)
+    let info = sys.display_info();
+    let mut frame_rgba = vec![0u8; info.rgba8_byte_len()];
+    let info = sys.render_display_rgba8(&mut frame_rgba);
+    let frame_crc = crc32_bytes(&frame_rgba);
+
+    if let Some(frame_path) = &cfg.dump_frame {
+        write_rgba_png(frame_path, info.width, info.height, &frame_rgba)?;
+        eprintln!(
+            "[psx-cli] Saved display frame {}x{} -> {} (CRC32=0x{frame_crc:08X})",
+            info.width,
+            info.height,
+            frame_path.display()
+        );
+    }
+
+    if let Some(vram_path) = &cfg.dump_vram {
+        let mut vram_rgba = vec![0u8; VRAM_PIXELS * 4];
+        sys.render_vram_rgba8(&mut vram_rgba);
+        let vram_crc = crc32_bytes(&vram_rgba);
+        write_rgba_png(vram_path, VRAM_WIDTH as u32, VRAM_HEIGHT as u32, &vram_rgba)?;
+        eprintln!(
+            "[psx-cli] Saved full VRAM 1024x512 -> {} (CRC32=0x{vram_crc:08X})",
+            vram_path.display()
+        );
+    }
+
+    let depth_label = match info.depth {
+        DisplayDepth::Bits15 => "15bpp",
+        DisplayDepth::Bits24 => "24bpp",
+    };
+    let std_label = match info.standard {
+        DisplayStandard::Ntsc => "NTSC",
+        DisplayStandard::Pal => "PAL",
+    };
     eprintln!(
-        "\n[psx-cli] Stopped ({stop_reason:?}) at cycle={} PC=0x{:08X} POST=0x{:X}",
+        "\n[psx-cli] Stopped ({stop_reason:?}) at cycle={} frames={} PC=0x{:08X} POST=0x{:X} | Display {}x{} ({depth_label} {std_label}) CRC32=0x{frame_crc:08X}",
         sys.scheduler.now(),
+        sys.frame_count(),
         sys.cpu.pc,
-        sys.bus.post_code()
+        sys.bus.post_code(),
+        info.width,
+        info.height,
     );
     Ok(())
 }

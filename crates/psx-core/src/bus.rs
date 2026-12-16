@@ -1,3 +1,8 @@
+use crate::dma::DmaController;
+use crate::gpu::{DisplayInfo, GpuTimingEdges, VRAM_PIXELS};
+use crate::scheduler::NTSC_CYCLES_PER_SCANLINE;
+use crate::sio0::{PadState, Sio0Pad};
+use crate::timers::Timers;
 use alloc::boxed::Box;
 use alloc::vec;
 use serde::{Deserialize, Serialize};
@@ -6,8 +11,6 @@ pub const RAM_BYTES: usize = 2 * 1024 * 1024;
 pub const SCRATCHPAD_BYTES: usize = 1024;
 pub const BIOS_BYTES: usize = 512 * 1024;
 pub const SPU_MMIO_BYTES: usize = 0x400;
-pub const MAX_DMA_OTC_WORDS: u32 = 0x0010_0000;
-pub const MAX_DMA_LINKED_LIST_NODES: usize = 16_384;
 
 /// MIPS virtual memory segment classification.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -67,20 +70,75 @@ pub enum BusError {
     UnmappedAddress(u32),
 }
 
-/// Trait implemented by GPU rasterizers (Phase 1 `NullGpu`, Phase 2 SIMD Software, Phase 4 `wgpu`).
+/// Trait implemented by GPU rasterizers (Phase 1 `NullGpu`, Phase 2 `SoftwareGpu`, Phase 4 `wgpu`).
 pub trait GpuBackend {
     fn read_gpuread(&mut self) -> u32;
     fn read_gpustat(&self) -> u32;
     fn write_gp0(&mut self, word: u32);
     fn write_gp1(&mut self, word: u32);
     fn toggle_interlace_field(&mut self);
+
+    fn take_irq_request(&mut self) -> bool {
+        false
+    }
+
+    fn dotclock_divider(&self) -> u32 {
+        8
+    }
+
+    fn is_pal(&self) -> bool {
+        false
+    }
+
+    fn enter_hblank(&mut self) -> GpuTimingEdges {
+        GpuTimingEdges {
+            entered_hblank: true,
+            ..GpuTimingEdges::default()
+        }
+    }
+
+    fn finish_scanline(&mut self) -> GpuTimingEdges {
+        GpuTimingEdges {
+            exited_hblank: true,
+            ..GpuTimingEdges::default()
+        }
+    }
+
+    fn next_hblank_start_cycles(&mut self) -> u64 {
+        (NTSC_CYCLES_PER_SCANLINE * 3) / 4
+    }
+
+    fn next_hblank_end_cycles(&mut self) -> u64 {
+        NTSC_CYCLES_PER_SCANLINE - (NTSC_CYCLES_PER_SCANLINE * 3) / 4
+    }
+
+    fn display_info(&self) -> DisplayInfo {
+        DisplayInfo::default()
+    }
+
+    fn render_display_rgba8(&self, out: &mut [u8]) -> DisplayInfo {
+        let info = self.display_info();
+        let bytes = info.rgba8_byte_len().min(out.len());
+        for px in out[..bytes].as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, 0xFF];
+        }
+        info
+    }
+
+    fn render_vram_rgba8(&self, out: &mut [u8]) {
+        let bytes = (VRAM_PIXELS * 4).min(out.len());
+        for px in out[..bytes].as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, 0xFF];
+        }
+    }
 }
 
-/// Minimal Phase 1 GPU stub reporting ready flags in `GPUSTAT` so BIOS and CPU/GTE tests boot cleanly.
+/// Minimal Phase 1 GPU stub reporting ready flags in `GPUSTAT` for lightweight CPU-only tests.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NullGpu {
     gpustat: u32,
     gpuread_latch: u32,
+    scanline: u16,
 }
 
 impl Default for NullGpu {
@@ -98,6 +156,7 @@ impl NullGpu {
         Self {
             gpustat: Self::INITIAL_GPUSTAT,
             gpuread_latch: 0,
+            scanline: 0,
         }
     }
 }
@@ -148,138 +207,22 @@ impl GpuBackend for NullGpu {
     fn toggle_interlace_field(&mut self) {
         self.gpustat ^= 1 << 31;
     }
-}
 
-#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
-struct DmaChannelRegs {
-    madr: u32,
-    bcr: u32,
-    chcr: u32,
-}
-
-#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
-struct TimerRegs {
-    counter: u16,
-    mode: u16,
-    target: u16,
-    last_sync_cycle: u64,
-}
-
-/// Standard PS1 Digital Pad (`0x5A41`) button bitmasks (active-high helper constants;
-/// `Sio0Pad` inverts them to PS1 active-low wire format).
-pub mod pad_buttons {
-    pub const SELECT: u16 = 1 << 0;
-    pub const START: u16 = 1 << 3;
-    pub const UP: u16 = 1 << 4;
-    pub const RIGHT: u16 = 1 << 5;
-    pub const DOWN: u16 = 1 << 6;
-    pub const LEFT: u16 = 1 << 7;
-    pub const L2: u16 = 1 << 8;
-    pub const R2: u16 = 1 << 9;
-    pub const L1: u16 = 1 << 10;
-    pub const R1: u16 = 1 << 11;
-    pub const TRIANGLE: u16 = 1 << 12;
-    pub const CIRCLE: u16 = 1 << 13;
-    pub const CROSS: u16 = 1 << 14;
-    pub const SQUARE: u16 = 1 << 15;
-}
-
-/// Phase 1 `SIO0` Controller Port 1 Digital Pad (`0x5A41`) SPI state machine.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Sio0Pad {
-    /// Active-high pressed button mask (`0` = no buttons pressed).
-    pressed_mask: u16,
-    ctrl: u16,
-    mode: u16,
-    baud: u16,
-    stage: u8,
-    rx_byte: u8,
-    rx_ready: bool,
-    irq_flag: bool,
-    ack_active_until: u64,
-    schedule_ack_irq: bool,
-}
-
-impl Sio0Pad {
-    fn status(&self, now_cycle: u64) -> u16 {
-        let mut st = 0x0005u16; // TX_RDY1 | TX_RDY2
-        if self.rx_ready {
-            st |= 1 << 1; // RX FIFO Not Empty
-        }
-        if now_cycle < self.ack_active_until {
-            st |= 1 << 7; // /ACK Input Level (active low on wire -> reads 1 when asserted)
-        }
-        if self.irq_flag {
-            st |= 1 << 9; // Interrupt Request
-        }
-        st
-    }
-
-    fn read_rx(&mut self) -> u8 {
-        self.rx_ready = false;
-        self.rx_byte
-    }
-
-    fn write_ctrl(&mut self, val: u16) {
-        if (val & 0x0010) != 0 {
-            self.irq_flag = false; // Acknowledge
-        }
-        if (val & 0x0040) != 0 || (val & 0x0002) == 0 {
-            // Reset or /CS deasserted -> return pad transaction to idle
-            self.stage = 0;
-            self.rx_ready = false;
-            self.ack_active_until = 0;
-        }
-        self.ctrl = val & !0x0050;
-    }
-
-    fn write_tx(&mut self, val: u8, now_cycle: u64) {
-        let active_low = !self.pressed_mask;
-        let port1_selected = (self.ctrl & 0x2002) == 0x0002;
-
-        let (reply, do_ack) = if !port1_selected {
-            self.stage = 0;
-            (0xFF, false)
-        } else {
-            match self.stage {
-                0 if val == 0x01 => {
-                    self.stage = 1;
-                    (0xFF, true)
-                }
-                1 if val == 0x42 => {
-                    self.stage = 2;
-                    (0x41, true) // Digital Pad ID low byte
-                }
-                2 => {
-                    self.stage = 3;
-                    (0x5A, true) // Ready byte
-                }
-                3 => {
-                    self.stage = 4;
-                    ((active_low & 0xFF) as u8, true)
-                }
-                4 => {
-                    self.stage = 0;
-                    (((active_low >> 8) & 0xFF) as u8, false)
-                }
-                _ => {
-                    self.stage = 0;
-                    (0xFF, false)
-                }
-            }
+    fn finish_scanline(&mut self) -> GpuTimingEdges {
+        let mut edges = GpuTimingEdges {
+            exited_hblank: true,
+            ..GpuTimingEdges::default()
         };
-
-        self.rx_byte = reply;
-        self.rx_ready = true;
-        if do_ack {
-            self.ack_active_until = now_cycle.saturating_add(400);
-            if (self.ctrl & 0x1000) != 0 {
-                self.irq_flag = true;
-                self.schedule_ack_irq = true;
-            }
-        } else {
-            self.ack_active_until = 0;
+        self.scanline += 1;
+        if self.scanline == 240 {
+            edges.entered_vblank = true;
+            self.toggle_interlace_field();
+        } else if self.scanline >= 263 {
+            self.scanline = 0;
+            edges.exited_vblank = true;
+            edges.frame_complete = true;
         }
+        edges
     }
 }
 
@@ -376,13 +319,11 @@ pub struct Bus<G: GpuBackend = NullGpu> {
     /// `0x1F80_1074` Interrupt Mask.
     i_mask: u16,
 
-    /// 7 DMA channels + `DPCR` (`0x1F80_10F0`) + `DICR` (`0x1F80_10F4`).
-    dma_channels: [DmaChannelRegs; 7],
-    dma_dpcr: u32,
-    dma_dicr: u32,
+    /// 7-channel DMA Controller (`0x1F80_1080..=0x1F80_10FF`).
+    pub dma: DmaController,
 
     /// 3 Root Counters (`0x1F80_1100..=0x1F80_112F`).
-    timers: [TimerRegs; 3],
+    pub timers: Timers,
 
     /// `SIO0` Digital Pad controller + `SIO1` stub registers (`0x1F80_1040..=0x1F80_105F`).
     sio0: Sio0Pad,
@@ -403,6 +344,9 @@ pub struct Bus<G: GpuBackend = NullGpu> {
     last_open_bus: u32,
     /// Current master clock cycle synced from `System` for lazy timer reads.
     clock_cycle: u64,
+    /// Fast summary flag indicating `System` must sync newly requested scheduler events
+    /// (SIO0 ACK IRQ, DMA slice resume, or Timer 0/1/2 target reschedules).
+    sched_sync_pending: bool,
 
     pub gpu: G,
 }
@@ -434,11 +378,9 @@ impl<G: GpuBackend> Bus<G> {
             biu_config: 0,
             i_stat: 0,
             i_mask: 0,
-            dma_channels: [DmaChannelRegs::default(); 7],
-            dma_dpcr: 0x0765_4321,
-            dma_dicr: 0,
-            timers: [TimerRegs::default(); 3],
-            sio0: Sio0Pad::default(),
+            dma: DmaController::new(),
+            timers: Timers::new(),
+            sio0: Sio0Pad::new(),
             sio1_regs: [0; 8],
             cdrom: CdRomStub::default(),
             mdec_status: 0x8004_0000, // FIFO empty, not busy
@@ -447,6 +389,7 @@ impl<G: GpuBackend> Bus<G> {
             exp2_tty_len: 0,
             last_open_bus: 0xFFFF_FFFF,
             clock_cycle: 0,
+            sched_sync_pending: false,
             gpu,
         }
     }
@@ -505,18 +448,114 @@ impl<G: GpuBackend> Bus<G> {
     /// Sets the active-high button mask (`pad_buttons::*`) for Controller Port 1 (`SIO0`).
     #[inline(always)]
     pub fn set_pad_buttons(&mut self, pressed_mask: u16) {
-        self.sio0.pressed_mask = pressed_mask;
+        self.sio0.set_pressed_mask(pressed_mask);
+    }
+
+    /// Sets typed Controller Port 1 (`SIO0`) button state.
+    #[inline(always)]
+    pub fn set_pad_state(&mut self, pad: PadState) {
+        self.sio0.set_pad_state(pad);
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_sched_sync_pending(&self) -> bool {
+        self.sched_sync_pending
+    }
+
+    #[inline(always)]
+    pub fn clear_sched_sync_pending(&mut self) {
+        self.sched_sync_pending = false;
+    }
+
+    /// Consumes a pending delay from `SIO0` to schedule `EventKind::Sio0AckIrq` (`IRQ7`).
+    #[inline(always)]
+    pub fn take_sio0_irq_delay(&mut self) -> Option<u64> {
+        self.sio0.take_irq_delay()
     }
 
     /// Consumes a pending request from `SIO0` to schedule `EventKind::Sio0AckIrq` (`IRQ7`).
     #[inline(always)]
     pub fn take_sio0_irq_request(&mut self) -> bool {
-        if self.sio0.schedule_ack_irq {
-            self.sio0.schedule_ack_irq = false;
-            true
-        } else {
-            false
+        self.sio0.take_irq_request()
+    }
+
+    /// Fires the delayed `SIO0` `/ACK` IRQ event, latching `JOY_STAT.9` and `IRQ7` into `I_STAT`.
+    #[inline]
+    pub fn on_sio0_ack_irq(&mut self, now_cycle: u64) {
+        self.clock_cycle = now_cycle;
+        if self.sio0.on_ack_irq(now_cycle) {
+            self.latch_irq(7);
         }
+    }
+
+    /// Consumes a pending `DMA2` linked-list slice resume delay (if active).
+    #[inline(always)]
+    pub fn take_dma_resume_delay(&mut self) -> Option<u64> {
+        self.dma.take_resume_delay()
+    }
+
+    /// Resumes one bounded slice of an active `DMA2` (`GPU`) linked-list transfer.
+    pub fn step_dma_slice(&mut self) -> Option<u64> {
+        let res = self.dma.step_gpu_linked_list(&self.ram, &mut self.gpu);
+        if res.irq3_pulse {
+            self.latch_irq(3);
+        }
+        if self.gpu.take_irq_request() {
+            self.latch_irq(1);
+        }
+        res.resume_delay_cycles
+    }
+
+    /// Handles GPU HBlank start edge, updating Timers 0/1 and latching any triggered timer IRQs.
+    pub fn on_hblank_start(&mut self, now_cycle: u64) -> GpuTimingEdges {
+        self.clock_cycle = now_cycle;
+        let edges = self.gpu.enter_hblank();
+        let dot_div = self.gpu.dotclock_divider();
+        let is_pal = self.gpu.is_pal();
+        if edges.entered_hblank {
+            let irq_mask = self.timers.on_hblank_start(now_cycle, dot_div, is_pal);
+            self.i_stat |= irq_mask & 0x07FF;
+            if self.timers.any_schedule_dirty() {
+                self.sched_sync_pending = true;
+            }
+        }
+        edges
+    }
+
+    /// Handles GPU scanline completion (HBlank end + VBlank transitions), latching `IRQ0` / Timer IRQs.
+    pub fn on_scanline_end(&mut self, now_cycle: u64) -> GpuTimingEdges {
+        self.clock_cycle = now_cycle;
+        let edges = self.gpu.finish_scanline();
+        let dot_div = self.gpu.dotclock_divider();
+        let is_pal = self.gpu.is_pal();
+        if edges.exited_hblank {
+            let irq_mask = self.timers.on_hblank_end(now_cycle, dot_div, is_pal);
+            self.i_stat |= irq_mask & 0x07FF;
+        }
+        if edges.entered_vblank {
+            self.latch_irq(0);
+            let irq_mask = self.timers.on_vblank_start(now_cycle, dot_div, is_pal);
+            self.i_stat |= irq_mask & 0x07FF;
+        } else if edges.exited_vblank {
+            let irq_mask = self.timers.on_vblank_end(now_cycle, dot_div, is_pal);
+            self.i_stat |= irq_mask & 0x07FF;
+        }
+        if self.timers.any_schedule_dirty() {
+            self.sched_sync_pending = true;
+        }
+        edges
+    }
+
+    /// Syncs a scheduled Root Counter (`0..=2`) event at `now_cycle` and returns the next IRQ delay.
+    pub fn on_timer_event(&mut self, idx: usize, now_cycle: u64) -> Option<u64> {
+        self.clock_cycle = now_cycle;
+        let dot_div = self.gpu.dotclock_divider();
+        let is_pal = self.gpu.is_pal();
+        if self.timers.sync_timer(idx, now_cycle, dot_div, is_pal) {
+            self.latch_irq(4 + idx as u8);
+        }
+        self.timers.next_irq_delta(idx, dot_div, is_pal)
     }
 
     #[inline(always)]
@@ -958,15 +997,11 @@ impl<G: GpuBackend> Bus<G> {
             // DMA channels 0..6
             0x1F80_1080..=0x1F80_10EF => {
                 let ch = ((phys - 0x1F80_1080) >> 4) as usize;
-                match (phys >> 2) & 3 {
-                    0 => self.dma_channels[ch].madr,
-                    1 => self.dma_channels[ch].bcr,
-                    2 => self.dma_channels[ch].chcr,
-                    _ => self.last_open_bus,
-                }
+                self.dma
+                    .read_channel(ch, (phys >> 2) & 3, self.last_open_bus)
             }
-            0x1F80_10F0 => self.dma_dpcr,
-            0x1F80_10F4 => self.dma_dicr,
+            0x1F80_10F0 => self.dma.dpcr(),
+            0x1F80_10F4 => self.dma.dicr(),
             0x1F80_1100..=0x1F80_112F => self.read_timer16(phys) as u32,
             0x1F80_1810 => self.gpu.read_gpuread(),
             0x1F80_1814 => self.gpu.read_gpustat(),
@@ -983,7 +1018,10 @@ impl<G: GpuBackend> Bus<G> {
 
     fn write_mmio8(&mut self, phys: u32, val: u8) {
         match phys {
-            0x1F80_1040 => self.sio0.write_tx(val, self.clock_cycle),
+            0x1F80_1040 => {
+                self.sio0.write_tx(val, self.clock_cycle);
+                self.sched_sync_pending = true;
+            }
             0x1F80_1041..=0x1F80_105F => {
                 if (phys & 1) == 0 {
                     self.write_mmio16(phys, val as u16);
@@ -1026,7 +1064,10 @@ impl<G: GpuBackend> Bus<G> {
 
     fn write_mmio16(&mut self, phys: u32, val: u16) {
         match phys {
-            0x1F80_1040 => self.sio0.write_tx(val as u8, self.clock_cycle),
+            0x1F80_1040 => {
+                self.sio0.write_tx(val as u8, self.clock_cycle);
+                self.sched_sync_pending = true;
+            }
             0x1F80_1048 => self.sio0.mode = val,
             0x1F80_104A => self.sio0.write_ctrl(val),
             0x1F80_104E => self.sio0.baud = val,
@@ -1067,28 +1108,41 @@ impl<G: GpuBackend> Bus<G> {
             0x1F80_1000..=0x1F80_1020 => {
                 self.memctrl[((phys - 0x1F80_1000) >> 2) as usize] = val;
             }
-            0x1F80_1040 => self.sio0.write_tx(val as u8, self.clock_cycle),
+            0x1F80_1040 => {
+                self.sio0.write_tx(val as u8, self.clock_cycle);
+                self.sched_sync_pending = true;
+            }
             0x1F80_1060 => self.ram_size_reg = val,
             0x1F80_1070 => self.i_stat &= val as u16,
             0x1F80_1074 => self.i_mask = (val as u16) & 0x07FF,
             0x1F80_1080..=0x1F80_10EF => {
                 let ch = ((phys - 0x1F80_1080) >> 4) as usize;
-                match (phys >> 2) & 3 {
-                    0 => self.dma_channels[ch].madr = val & 0x00FF_FFFF,
-                    1 => self.dma_channels[ch].bcr = val,
-                    2 => {
-                        self.dma_channels[ch].chcr = val;
-                        if (val & (1 << 24)) != 0 {
-                            self.execute_dma_channel(ch);
-                        }
-                    }
-                    _ => {}
+                let res =
+                    self.dma
+                        .write_channel(ch, (phys >> 2) & 3, val, &mut self.ram, &mut self.gpu);
+                if res.irq3_pulse {
+                    self.latch_irq(3);
+                }
+                if res.resume_delay_cycles.is_some() {
+                    self.sched_sync_pending = true;
+                }
+                if self.gpu.take_irq_request() {
+                    self.latch_irq(1);
                 }
             }
-            0x1F80_10F0 => self.dma_dpcr = val,
-            0x1F80_10F4 => self.write_dma_dicr(val),
+            0x1F80_10F0 => self.dma.write_dpcr(val),
+            0x1F80_10F4 => {
+                if self.dma.write_dicr(val) {
+                    self.latch_irq(3);
+                }
+            }
             0x1F80_1100..=0x1F80_112F => self.write_timer16(phys, val as u16),
-            0x1F80_1810 => self.gpu.write_gp0(val),
+            0x1F80_1810 => {
+                self.gpu.write_gp0(val);
+                if self.gpu.take_irq_request() {
+                    self.latch_irq(1);
+                }
+            }
             0x1F80_1814 => self.gpu.write_gp1(val),
             0x1F80_1820 => {}
             0x1F80_1824 => {
@@ -1105,164 +1159,38 @@ impl<G: GpuBackend> Bus<G> {
     }
 
     // ========================================================================
-    // Lazy Root Counter & Basic DMA Execution (OTC + GPU)
+    // Root Counter MMIO Helpers (`0x1F80_1100..=0x1F80_112F`)
     // ========================================================================
 
-    fn sync_timer(&mut self, idx: usize) {
-        let elapsed = self
-            .clock_cycle
-            .saturating_sub(self.timers[idx].last_sync_cycle);
-        let div = if idx == 2 && (self.timers[idx].mode & (1 << 9)) != 0 {
-            8u64
-        } else if idx == 1 && (self.timers[idx].mode & (1 << 8)) != 0 {
-            2_148u64 // HBlank clock approximation
-        } else {
-            1u64
-        };
-        let ticks = elapsed / div;
-        if ticks > 0 {
-            self.timers[idx].last_sync_cycle += ticks * div;
-            let cur = self.timers[idx].counter as u64 + ticks;
-            if cur >= 0xFFFF {
-                self.timers[idx].mode |= 1 << 12; // Reached 0xFFFF flag
-            }
-            self.timers[idx].counter = cur as u16;
-        }
-    }
-
     fn read_timer16(&mut self, phys: u32) -> u16 {
-        let idx = ((phys - 0x1F80_1100) >> 4) as usize;
-        if idx >= 3 {
-            return 0;
+        let dot_div = self.gpu.dotclock_divider();
+        let is_pal = self.gpu.is_pal();
+        let (val, irq) = self.timers.read16(phys, self.clock_cycle, dot_div, is_pal);
+        if let Some(bit) = irq {
+            self.latch_irq(bit);
         }
-        self.sync_timer(idx);
-        match (phys >> 2) & 3 {
-            0 => self.timers[idx].counter,
-            1 => {
-                let m = self.timers[idx].mode;
-                self.timers[idx].mode &= !(0x1800); // Bits 11-12 cleared on read
-                m
-            }
-            2 => self.timers[idx].target,
-            _ => 0,
-        }
+        val
     }
 
     fn write_timer16(&mut self, phys: u32, val: u16) {
-        let idx = ((phys - 0x1F80_1100) >> 4) as usize;
-        if idx >= 3 {
-            return;
+        let dot_div = self.gpu.dotclock_divider();
+        let is_pal = self.gpu.is_pal();
+        if let Some(bit) = self
+            .timers
+            .write16(phys, val, self.clock_cycle, dot_div, is_pal)
+        {
+            self.latch_irq(bit);
         }
-        self.sync_timer(idx);
-        match (phys >> 2) & 3 {
-            0 => self.timers[idx].counter = val,
-            1 => {
-                self.timers[idx].mode = (val & 0x03FF) | (1 << 10);
-                self.timers[idx].counter = 0;
-            }
-            2 => self.timers[idx].target = val,
-            _ => {}
+        if self.timers.any_schedule_dirty() {
+            self.sched_sync_pending = true;
         }
-    }
-
-    fn write_dma_dicr(&mut self, val: u32) {
-        let prev_master = (self.dma_dicr >> 31) & 1;
-        // Bits 24..30 are write-1-to-acknowledge!
-        let ack_mask = val & 0x7F00_0000;
-        let flags = (self.dma_dicr & 0x7F00_0000) & !ack_mask;
-        let cfg = val & 0x00FF_803F;
-        self.dma_dicr = cfg | flags;
-        self.refresh_dma_master_irq(prev_master);
-    }
-
-    fn refresh_dma_master_irq(&mut self, prev_master: u32) {
-        let force = (self.dma_dicr & (1 << 15)) != 0;
-        let master_en = (self.dma_dicr & (1 << 23)) != 0;
-        let enabled_flags = ((self.dma_dicr >> 24) & (self.dma_dicr >> 16)) & 0x7F;
-        let next_master = u32::from(force || (master_en && enabled_flags != 0));
-        self.dma_dicr = (self.dma_dicr & !(1 << 31)) | (next_master << 31);
-        if prev_master == 0 && next_master == 1 {
-            self.latch_irq(3);
-        }
-    }
-
-    fn execute_dma_channel(&mut self, ch: usize) {
-        let enabled = ((self.dma_dpcr >> (ch * 4 + 3)) & 1) != 0;
-        if !enabled {
-            return;
-        }
-
-        match ch {
-            // DMA2: GPU (Block & Linked-List Ordering Table)
-            2 => {
-                let sync_mode = (self.dma_channels[2].chcr >> 9) & 3;
-                let from_ram = (self.dma_channels[2].chcr & 1) != 0;
-                if sync_mode == 2 && from_ram {
-                    let mut addr = self.dma_channels[2].madr & 0x001F_FFFC;
-                    let mut nodes = 0usize;
-                    while nodes < MAX_DMA_LINKED_LIST_NODES {
-                        nodes += 1;
-                        let off = addr as usize;
-                        let header = u32::from_le_bytes([
-                            self.ram[off],
-                            self.ram[off + 1],
-                            self.ram[off + 2],
-                            self.ram[off + 3],
-                        ]);
-                        let count = header >> 24;
-                        for i in 1..=count {
-                            let w_off = ((addr.wrapping_add(i * 4)) & 0x001F_FFFC) as usize;
-                            let word = u32::from_le_bytes([
-                                self.ram[w_off],
-                                self.ram[w_off + 1],
-                                self.ram[w_off + 2],
-                                self.ram[w_off + 3],
-                            ]);
-                            self.gpu.write_gp0(word);
-                        }
-                        let next = header & 0x00FF_FFFF;
-                        if (next & 0x0080_0000) != 0 {
-                            break;
-                        }
-                        addr = next & 0x001F_FFFC;
-                    }
-                }
-            }
-            // DMA6: OTC (Reverse RAM Ordering Table Clear)
-            6 => {
-                let mut count = self.dma_channels[6].bcr & 0xFFFF;
-                if count == 0 {
-                    count = 0x10000;
-                }
-                count = count.min(MAX_DMA_OTC_WORDS);
-                let mut addr = self.dma_channels[6].madr & 0x001F_FFFC;
-                for rem in (1..=count).rev() {
-                    let val = if rem == 1 {
-                        0x00FF_FFFF
-                    } else {
-                        addr.wrapping_sub(4) & 0x001F_FFFF
-                    };
-                    let off = addr as usize;
-                    self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
-                    addr = addr.wrapping_sub(4) & 0x001F_FFFC;
-                }
-            }
-            _ => {}
-        }
-
-        // Clear start/busy/trigger bits (bits 24 & 28) and raise channel completion flag
-        self.dma_channels[ch].chcr &= !((1 << 24) | (1 << 28));
-        let prev_master = (self.dma_dicr >> 31) & 1;
-        if (self.dma_dicr & (1 << (16 + ch))) != 0 {
-            self.dma_dicr |= 1 << (24 + ch);
-        }
-        self.refresh_dma_master_irq(prev_master);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sio0::pad_buttons;
 
     #[test]
     fn ram_mirrors_four_times_across_8mb_and_across_segments() {
@@ -1353,10 +1281,12 @@ mod tests {
         // Select Port 1 (/CS bit 1), TX/RX enable (bits 0,2), ACK IRQ enable (bit 12)
         bus.write16(0x1F80_104A, 0x1007).unwrap();
 
-        // Byte 0: 0x01 (Controller address) -> 0xFF + /ACK + IRQ7 request
+        // Byte 0: 0x01 (Controller address) -> 0xFF + /ACK + delayed IRQ7 request
         bus.write8(0x1F80_1040, 0x01).unwrap();
         assert!(bus.take_sio0_irq_request());
-        assert_eq!(bus.read16(0x1F80_1044).unwrap().0 & 0x0282, 0x0282);
+        assert_eq!(bus.read16(0x1F80_1044).unwrap().0 & 0x0082, 0x0082);
+        bus.on_sio0_ack_irq(300);
+        assert_ne!(bus.read16(0x1F80_1044).unwrap().0 & 0x0200, 0);
         assert_eq!(bus.read8(0x1F80_1040).unwrap().0, 0xFF);
 
         // Byte 1: 0x42 (Read Pad) -> 0x41 (Digital Pad ID)

@@ -18,6 +18,7 @@ pub const MAX_CPU_SLICE_CYCLES: u64 = 128;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum EventKind {
+    GpuHblankStart,
     GpuScanline,
     VblankEdge,
     SpuCatchUp,
