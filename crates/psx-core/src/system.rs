@@ -1,7 +1,10 @@
 use crate::bus::{Bus, GpuBackend, NullGpu, RAM_BYTES};
-use crate::cpu::Cpu;
+#[cfg(feature = "jit")]
+use crate::cpu::jit::JitEngine;
+use crate::cpu::{CachedInterpreter, Cpu, CpuMode};
 use crate::disc::DiscSource;
 use crate::exe::{BIOS_SHELL_ENTRY_PC, PsxExe};
+use crate::gamedb::{GameDbEntry, VramReadbackMode, detect_disc_serial, lookup_gamedb};
 use crate::gpu::{DisplayInfo, SoftwareGpu};
 use crate::savestate::{
     SaveStateError, compute_state_hash_crc32, decode_savestate, encode_savestate,
@@ -116,6 +119,16 @@ pub struct System<G: GpuBackend = SoftwareGpu> {
     pub cpu: Cpu,
     pub bus: Bus<G>,
     pub scheduler: EventScheduler,
+    cpu_mode: CpuMode,
+    cached: CachedInterpreter,
+    #[cfg(feature = "jit")]
+    jit: JitEngine,
+    cpu_overclock_pct: u16,
+    user_overclock_override: bool,
+    overclock_cycle_rem: u64,
+    total_cpu_cycles: u64,
+    detected_serial: Option<String>,
+    active_gamedb: Option<&'static GameDbEntry>,
     frame_count: u64,
     pending_exe: Option<PsxExe>,
     exe_args: Vec<String>,
@@ -152,11 +165,123 @@ impl<G: GpuBackend> System<G> {
             cpu: Cpu::new_reset(),
             bus,
             scheduler,
+            cpu_mode: CpuMode::Interpreter,
+            cached: CachedInterpreter::new(),
+            #[cfg(feature = "jit")]
+            jit: JitEngine::new(),
+            cpu_overclock_pct: 100,
+            user_overclock_override: false,
+            overclock_cycle_rem: 0,
+            total_cpu_cycles: 0,
+            detected_serial: None,
+            active_gamedb: None,
             frame_count: 0,
             pending_exe: None,
             exe_args: Vec::new(),
             exe_sideloaded: false,
             trace: TraceRingBuffer::with_capacity(0),
+        }
+    }
+
+    /// Selects the active CPU execution tier (`Interpreter`, `Cached`, or `Jit`).
+    pub fn set_cpu_mode(&mut self, mode: CpuMode) {
+        if self.cpu_mode != mode {
+            self.cpu_mode = mode;
+            self.clear_cpu_caches();
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn cpu_mode(&self) -> CpuMode {
+        self.cpu_mode
+    }
+
+    /// Configures CPU clock scaling (`100..=500` %) while keeping SPU @ 44.1 kHz and GPU VBlank fixed.
+    pub fn set_cpu_overclock_pct(&mut self, pct: u16) {
+        self.cpu_overclock_pct = pct.clamp(100, 500);
+        self.user_overclock_override = true;
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn cpu_overclock_pct(&self) -> u16 {
+        self.cpu_overclock_pct
+    }
+
+    /// Total raw CPU cycles executed (including overclock multiplier, for `Mcyc/s` benchmarks).
+    #[inline(always)]
+    #[must_use]
+    pub const fn total_cpu_cycles(&self) -> u64 {
+        self.total_cpu_cycles
+    }
+
+    /// Configures data-only CD-ROM read speedup (`1..=10`; never speeds up XA-ADPCM or CD-DA).
+    pub fn set_cd_read_speedup(&mut self, speedup: u8) {
+        self.bus.cdrom.set_read_speedup(speedup);
+    }
+
+    fn clear_cpu_caches(&mut self) {
+        self.cached.clear();
+        #[cfg(feature = "jit")]
+        self.jit.clear();
+    }
+
+    /// Enables or disables PGXP floating-point vertex shadow tracking.
+    pub fn set_pgxp_enabled(&mut self, enabled: bool) {
+        self.bus.pgxp.set_enabled(enabled);
+        self.clear_cpu_caches();
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn pgxp_enabled(&self) -> bool {
+        self.bus.pgxp.is_enabled()
+    }
+
+    /// Returns the normalized serial (`XXXX-00000`) detected from the mounted disc's `SYSTEM.CNF`.
+    #[inline(always)]
+    #[must_use]
+    pub fn detected_serial(&self) -> Option<&str> {
+        self.detected_serial.as_deref()
+    }
+
+    /// Returns the active compiled `GameDbEntry` for the currently mounted disc, if matched.
+    #[inline(always)]
+    #[must_use]
+    pub const fn active_gamedb(&self) -> Option<&'static GameDbEntry> {
+        self.active_gamedb
+    }
+
+    fn apply_gamedb_for_disc(&mut self, disc: &mut dyn DiscSource) {
+        let serial = detect_disc_serial(disc);
+        let entry = serial.as_deref().and_then(lookup_gamedb);
+        self.detected_serial = serial;
+        self.active_gamedb = entry;
+
+        if let Some(e) = entry {
+            self.bus
+                .cdrom
+                .set_disable_speedup_on_xa_str(e.disable_cd_speedup_on_xa_str);
+            self.bus.pgxp.set_disable_2d(e.disable_pgxp_2d);
+            self.bus.gpu.set_pgxp_disable_2d(e.disable_pgxp_2d);
+            self.bus.gpu.set_vram_readback_mode(e.vram_readback_mode);
+            if let Some(kind) = e.default_controller {
+                self.bus.set_controller_kind(0, kind);
+            }
+            if !self.user_overclock_override {
+                self.cpu_overclock_pct = e.cpu_overclock_pct.unwrap_or(100).clamp(100, 500);
+            }
+        } else {
+            self.bus.cdrom.set_disable_speedup_on_xa_str(false);
+            self.bus.pgxp.set_disable_2d(false);
+            self.bus.gpu.set_pgxp_disable_2d(false);
+            self.bus
+                .gpu
+                .set_vram_readback_mode(VramReadbackMode::Default);
+            if !self.user_overclock_override {
+                self.cpu_overclock_pct = 100;
+            }
         }
     }
 
@@ -240,14 +365,16 @@ impl<G: GpuBackend> System<G> {
         self.bus.spu.drain_audio_samples(out)
     }
 
-    /// Inserts a CD-ROM image prior to boot.
-    pub fn insert_disc(&mut self, disc: Box<dyn DiscSource>) {
+    /// Inserts a CD-ROM image prior to boot and applies any matching `GameDbEntry` overrides.
+    pub fn insert_disc(&mut self, mut disc: Box<dyn DiscSource>) {
+        self.apply_gamedb_for_disc(disc.as_mut());
         self.bus.insert_disc_initial(disc);
     }
 
     /// Swaps the current CD-ROM image at runtime (lid open -> insert new disc).
-    pub fn swap_disc(&mut self, disc: Box<dyn DiscSource>) {
+    pub fn swap_disc(&mut self, mut disc: Box<dyn DiscSource>) {
         self.bus.eject_disc();
+        self.apply_gamedb_for_disc(disc.as_mut());
         self.bus.insert_disc_swap(disc);
         self.scheduler.cancel(EventKind::CdRomSector);
     }
@@ -255,6 +382,9 @@ impl<G: GpuBackend> System<G> {
     /// Ejects the current disc and opens the CD-ROM lid at runtime.
     pub fn eject_disc(&mut self) {
         self.bus.eject_disc();
+        self.detected_serial = None;
+        self.active_gamedb = None;
+        self.bus.cdrom.set_disable_speedup_on_xa_str(false);
         self.scheduler.cancel(EventKind::CdRomSector);
     }
 
@@ -280,6 +410,11 @@ impl<G: GpuBackend> System<G> {
         self.scheduler.schedule(first_spu, EventKind::SpuCatchUp);
         self.frame_count = 0;
         self.exe_sideloaded = false;
+        self.overclock_cycle_rem = 0;
+        self.total_cpu_cycles = 0;
+        self.clear_cpu_caches();
+        self.bus.invalidate_all_ram_pages();
+        self.bus.pgxp.clear();
         Ok(())
     }
 
@@ -340,7 +475,12 @@ impl<G: GpuBackend> System<G> {
         let copy_len = dst_end - dst_start;
         ram[dst_start..dst_end].copy_from_slice(&exe.payload[..copy_len]);
 
-        // Flush CPU I-Cache lines across the loaded executable range so stale BIOS unpacker lines aren't run
+        // Flush CPU I-Cache lines and 4 KB code-page generations across the loaded executable range
+        if exe.memfill_size > 0 {
+            self.bus
+                .invalidate_ram_range(exe.memfill_addr, exe.memfill_size as usize);
+        }
+        self.bus.invalidate_ram_range(exe.load_addr, copy_len);
         for off in (0..copy_len).step_by(16) {
             self.cpu
                 .invalidate_icache_line(exe.load_addr.wrapping_add(off as u32));
@@ -444,6 +584,125 @@ impl<G: GpuBackend> System<G> {
         }
     }
 
+    #[inline(always)]
+    fn advance_cpu_cycles(&mut self, elapsed_cpu: u64) {
+        self.total_cpu_cycles = self.total_cpu_cycles.saturating_add(elapsed_cpu);
+        let pct = self.cpu_overclock_pct;
+        if pct == 100 {
+            self.scheduler.advance(elapsed_cpu);
+        } else {
+            let numer = elapsed_cpu
+                .saturating_mul(100)
+                .saturating_add(self.overclock_cycle_rem);
+            let master_delta = numer / u64::from(pct);
+            self.overclock_cycle_rem = numer % u64::from(pct);
+            if master_delta > 0 {
+                self.scheduler.advance(master_delta);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn cpu_cycles_for_master_span(&self, master_span: u64) -> u64 {
+        let pct = self.cpu_overclock_pct;
+        if pct == 100 {
+            master_span
+        } else {
+            master_span
+                .saturating_mul(u64::from(pct))
+                .saturating_sub(self.overclock_cycle_rem)
+                / 100
+        }
+    }
+
+    #[inline]
+    fn check_pc_hooks<T: TtySink>(
+        &mut self,
+        check_shell: bool,
+        stop_at_shell: bool,
+        tty: &mut T,
+    ) -> bool {
+        if check_shell && self.cpu.pc == BIOS_SHELL_ENTRY_PC {
+            if let Some(exe) = self.pending_exe.take() {
+                self.apply_exe_now(&exe);
+            } else if stop_at_shell {
+                return true;
+            }
+        }
+        if (self.cpu.pc & 0x1FFF_FFEF) == 0x0000_00A0 {
+            let phys_pc = self.cpu.pc & 0x1FFF_FFFF;
+            if (phys_pc == 0x0000_00B0 && self.cpu.regs[9] == 0x3D)
+                || (phys_pc == 0x0000_00A0 && self.cpu.regs[9] == 0x3C)
+            {
+                tty.on_tty_byte(self.cpu.regs[4] as u8);
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn flush_post_step_io<T: TtySink>(&mut self, tty: &mut T) {
+        if self.bus.has_sched_sync_pending() {
+            self.sync_bus_scheduler_requests();
+        }
+        if self.bus.has_exp2_tty() {
+            let (exp2_bytes, exp2_len) = self.bus.drain_exp2_tty();
+            for &b in &exp2_bytes[..exp2_len] {
+                tty.on_tty_byte(b);
+            }
+        }
+    }
+
+    /// Executes exactly one Tier-1 instruction and dispatches any due scheduler events.
+    /// Used by `--diff-trace` lockstep verification against `Cached` and `Jit` engines.
+    pub fn step_single_instruction<T: TtySink>(&mut self, tty: &mut T) {
+        let _ = self.check_pc_hooks(self.pending_exe.is_some(), false, tty);
+        let now = self.scheduler.now();
+        self.bus.sync_clock(now);
+        let elapsed = self.cpu.step_instruction(&mut self.bus);
+        self.advance_cpu_cycles(elapsed);
+        self.flush_post_step_io(tty);
+        while let Some(ev) = self.scheduler.pop_due() {
+            self.dispatch_event(ev);
+        }
+    }
+
+    /// Executes one basic block (under `Cached`/`Jit`) or one instruction (fallback/`Interpreter`),
+    /// returning the number of retired MIPS instructions.
+    pub fn step_block_for_diff<T: TtySink>(&mut self, tty: &mut T) -> u64 {
+        let before = self.cpu.retired_insns();
+        let _ = self.check_pc_hooks(self.pending_exe.is_some(), false, tty);
+        let now = self.scheduler.now();
+        self.bus.sync_clock(now);
+        let next_ev = self.scheduler.next_event_cycle();
+        let safe_cpu = self.cpu_cycles_for_master_span(next_ev.saturating_sub(now));
+
+        let elapsed = match self.cpu_mode {
+            CpuMode::Interpreter => self.cpu.step_instruction(&mut self.bus),
+            CpuMode::Cached => self
+                .cached
+                .try_step_block(&mut self.cpu, &mut self.bus, safe_cpu)
+                .unwrap_or_else(|| self.cpu.step_instruction(&mut self.bus)),
+            CpuMode::Jit => {
+                #[cfg(feature = "jit")]
+                let ran = self
+                    .jit
+                    .try_run(&mut self.cpu, &mut self.bus, 1, safe_cpu, false);
+                #[cfg(not(feature = "jit"))]
+                let ran = self
+                    .cached
+                    .try_step_block(&mut self.cpu, &mut self.bus, safe_cpu);
+                ran.unwrap_or_else(|| self.cpu.step_instruction(&mut self.bus))
+            }
+        };
+        self.advance_cpu_cycles(elapsed);
+        self.flush_post_step_io(tty);
+        while let Some(ev) = self.scheduler.pop_due() {
+            self.dispatch_event(ev);
+        }
+        self.cpu.retired_insns().wrapping_sub(before)
+    }
+
     /// Runs deterministically until `max_cycle` (or `0x8003_0000` shell entry if `stop_at_shell` is set).
     pub fn run_until_cycle<T: TtySink>(
         &mut self,
@@ -452,62 +711,86 @@ impl<G: GpuBackend> System<G> {
         tty: &mut T,
     ) -> StepStopReason {
         let trace_enabled = self.trace.is_enabled();
+        let mode = if trace_enabled {
+            CpuMode::Interpreter
+        } else {
+            self.cpu_mode
+        };
+
         while self.scheduler.now() < max_cycle {
-            let slice_limit = self
-                .scheduler
-                .next_event_cycle()
-                .min(max_cycle)
-                .min(self.scheduler.now().saturating_add(MAX_CPU_SLICE_CYCLES));
             let check_shell = self.pending_exe.is_some() || stop_at_shell;
 
-            while self.scheduler.now() < slice_limit {
-                // 1. Check BIOS shell hook (`0x8003_0000`) BEFORE executing shell instruction
-                if check_shell && self.cpu.pc == BIOS_SHELL_ENTRY_PC {
-                    if let Some(exe) = self.pending_exe.take() {
-                        self.apply_exe_now(&exe);
-                    } else if stop_at_shell {
+            if mode == CpuMode::Interpreter {
+                let slice_limit = self
+                    .scheduler
+                    .next_event_cycle()
+                    .min(max_cycle)
+                    .min(self.scheduler.now().saturating_add(MAX_CPU_SLICE_CYCLES));
+                while self.scheduler.now() < slice_limit {
+                    if self.check_pc_hooks(check_shell, stop_at_shell, tty) {
                         return StepStopReason::ReachedShell;
                     }
-                }
+                    let step_cycle = self.scheduler.now();
+                    let step_pc = self.cpu.pc;
+                    self.bus.sync_clock(step_cycle);
 
-                // 2. Intercept BIOS `putchar` syscalls: A0(0x3C) and B0(0x3D)
-                if (self.cpu.pc & 0x1FFF_FFEF) == 0x0000_00A0 {
-                    let phys_pc = self.cpu.pc & 0x1FFF_FFFF;
-                    if (phys_pc == 0x0000_00B0 && self.cpu.regs[9] == 0x3D)
-                        || (phys_pc == 0x0000_00A0 && self.cpu.regs[9] == 0x3C)
-                    {
-                        tty.on_tty_byte(self.cpu.regs[4] as u8);
+                    let elapsed = self.cpu.step_instruction(&mut self.bus);
+                    self.advance_cpu_cycles(elapsed);
+
+                    if trace_enabled {
+                        self.trace.push(TraceEntry {
+                            cycle: step_cycle,
+                            pc: step_pc,
+                            opcode: self.cpu.last_opcode,
+                            v0: self.cpu.regs[2],
+                            a0: self.cpu.regs[4],
+                            sp: self.cpu.regs[29],
+                            ra: self.cpu.regs[31],
+                        });
                     }
+                    self.flush_post_step_io(tty);
                 }
+            } else {
+                let event_limit = self.scheduler.next_event_cycle().min(max_cycle);
+                let mut slice_budget = self
+                    .cpu_cycles_for_master_span(event_limit.saturating_sub(self.scheduler.now()))
+                    .clamp(1, MAX_CPU_SLICE_CYCLES);
 
-                let step_cycle = self.scheduler.now();
-                let step_pc = self.cpu.pc;
-                self.bus.sync_clock(step_cycle);
+                while slice_budget > 0 && self.scheduler.now() < event_limit {
+                    if self.check_pc_hooks(check_shell, stop_at_shell, tty) {
+                        return StepStopReason::ReachedShell;
+                    }
+                    let now = self.scheduler.now();
+                    let safe_cpu = self.cpu_cycles_for_master_span(event_limit.saturating_sub(now));
+                    self.bus.sync_clock(now);
 
-                let elapsed = self.cpu.step_instruction(&mut self.bus);
-                self.scheduler.advance(elapsed);
-
-                if self.bus.has_sched_sync_pending() {
-                    self.sync_bus_scheduler_requests();
-                }
-
-                if trace_enabled {
-                    self.trace.push(TraceEntry {
-                        cycle: step_cycle,
-                        pc: step_pc,
-                        opcode: self.cpu.last_opcode,
-                        v0: self.cpu.regs[2],
-                        a0: self.cpu.regs[4],
-                        sp: self.cpu.regs[29],
-                        ra: self.cpu.regs[31],
-                    });
-                }
-
-                // 3. Forward any Expansion 2 DUART / debug console bytes (fast-path skip when empty)
-                if self.bus.has_exp2_tty() {
-                    let (exp2_bytes, exp2_len) = self.bus.drain_exp2_tty();
-                    for &b in &exp2_bytes[..exp2_len] {
-                        tty.on_tty_byte(b);
+                    let elapsed = if mode == CpuMode::Jit {
+                        #[cfg(feature = "jit")]
+                        let ran = self.jit.try_run(
+                            &mut self.cpu,
+                            &mut self.bus,
+                            slice_budget,
+                            safe_cpu,
+                            true,
+                        );
+                        #[cfg(not(feature = "jit"))]
+                        let ran =
+                            self.cached
+                                .try_step_block(&mut self.cpu, &mut self.bus, safe_cpu);
+                        ran.unwrap_or_else(|| self.cpu.step_instruction(&mut self.bus))
+                    } else if let Some(c) =
+                        self.cached
+                            .try_step_block(&mut self.cpu, &mut self.bus, safe_cpu)
+                    {
+                        c
+                    } else {
+                        self.cpu.step_instruction(&mut self.bus)
+                    };
+                    self.advance_cpu_cycles(elapsed);
+                    slice_budget = slice_budget.saturating_sub(elapsed);
+                    if self.bus.has_sched_sync_pending() || self.bus.has_exp2_tty() {
+                        self.flush_post_step_io(tty);
+                        break;
                     }
                 }
             }
@@ -609,7 +892,9 @@ impl<G: GpuBackend> System<G> {
 
     /// Validates and restores a complete, versioned save state (preserving loaded BIOS & Disc).
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), SaveStateError> {
-        decode_savestate(self, bytes)
+        decode_savestate(self, bytes)?;
+        self.clear_cpu_caches();
+        Ok(())
     }
 
     /// Computes a deterministic IEEE CRC-32 digest across CPU, RAM, Scratchpad, VRAM, and SPU RAM.
@@ -628,6 +913,7 @@ impl<G: GpuBackend> System<G> {
         let (cpu, sched): (Cpu, EventScheduler) = postcard::from_bytes(bytes)?;
         self.cpu = cpu;
         self.scheduler = sched;
+        self.clear_cpu_caches();
         Ok(())
     }
 }

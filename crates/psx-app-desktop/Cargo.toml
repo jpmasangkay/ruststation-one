@@ -7,9 +7,13 @@ license.workspace = true
 [dependencies]
 psx-core.workspace = true
 psx-disc.workspace = true
-bytemuck = { version = "1.25", features = ["derive"] }
+psx-gpu-wgpu.workspace = true
+bytemuck.workspace = true
 cpal = "0.15"
-pollster = "0.4"
+pollster.workspace = true
 rtrb = "0.3"
-wgpu = "25"
+wgpu.workspace = true
 winit = "0.30"
+
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios"), not(target_arch = "wasm32")))'.dependencies]
+psx-core = { workspace = true, features = ["jit"] }

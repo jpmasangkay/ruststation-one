@@ -7,4 +7,8 @@ license.workspace = true
 [dependencies]
 psx-core.workspace = true
 psx-disc.workspace = true
+psx-gpu-wgpu.workspace = true
 png = "0.18"
+
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios"), not(target_arch = "wasm32")))'.dependencies]
+psx-core = { workspace = true, features = ["jit"] }

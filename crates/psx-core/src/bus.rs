@@ -1,8 +1,10 @@
 use crate::cdrom::{CdRom, CdRomSnapshot};
 use crate::disc::DiscSource;
 use crate::dma::{DmaController, DmaDevices};
+use crate::gamedb::VramReadbackMode;
 use crate::gpu::{DisplayInfo, GpuTimingEdges, VRAM_PIXELS};
 use crate::mdec::Mdec;
+use crate::pgxp::{PgxpMemory, PgxpVertex};
 use crate::scheduler::NTSC_CYCLES_PER_SCANLINE;
 use crate::sio0::{ControllerKind, MemoryCard, PadState, RumbleState, Sio0Pad, Sio0Snapshot};
 use crate::spu::{Spu, SpuSnapshot};
@@ -15,6 +17,11 @@ use serde::{Deserialize, Serialize};
 pub const RAM_BYTES: usize = 2 * 1024 * 1024;
 pub const SCRATCHPAD_BYTES: usize = 1024;
 pub const BIOS_BYTES: usize = 512 * 1024;
+
+/// 4 KB code-page granularity for Tier-2 cached interpreter & Tier-3 JIT invalidation.
+pub const CODE_PAGE_SHIFT: u32 = 12;
+pub const CODE_PAGE_SIZE: usize = 1 << CODE_PAGE_SHIFT;
+pub const CODE_PAGE_COUNT: usize = RAM_BYTES >> CODE_PAGE_SHIFT;
 
 /// MIPS virtual memory segment classification.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -81,6 +88,20 @@ pub trait GpuBackend {
     fn write_gp0(&mut self, word: u32);
     fn write_gp1(&mut self, word: u32);
     fn toggle_interlace_field(&mut self);
+
+    #[inline(always)]
+    fn write_gp0_with_pgxp(&mut self, word: u32, _pgxp: PgxpVertex) {
+        self.write_gp0(word);
+    }
+
+    #[inline(always)]
+    fn sync_clock(&mut self, _now_cycle: u64) {}
+
+    #[inline(always)]
+    fn set_pgxp_disable_2d(&mut self, _disable: bool) {}
+
+    #[inline(always)]
+    fn set_vram_readback_mode(&mut self, _mode: VramReadbackMode) {}
 
     fn take_irq_request(&mut self) -> bool {
         false
@@ -331,6 +352,18 @@ pub struct Bus<G: GpuBackend = NullGpu> {
     /// (SIO0 ACK IRQ, DMA slice resume, or Timer 0/1/2 target reschedules).
     sched_sync_pending: bool,
 
+    /// 512 x 4 KB Main RAM page generation counters (incremented on CPU/DMA/load-state writes).
+    ram_page_gen: Box<[u32; CODE_PAGE_COUNT]>,
+    /// 512-bit bitmap of 4 KB Main RAM pages currently holding compiled cached/JIT blocks.
+    code_page_bitmap: [u64; CODE_PAGE_COUNT / 64],
+    /// Global epoch bumped on `u32` page-generation wraparound or full invalidation.
+    ram_gen_epoch: u64,
+    /// Bumped whenever `RAM_SIZE` (`0x1F80_1060`) changes the active RAM mirror window.
+    ram_window_gen: u32,
+
+    /// Optional PGXP floating-point shadow memory (lazily allocated when enabled).
+    pub pgxp: PgxpMemory,
+
     pub gpu: G,
 }
 
@@ -373,6 +406,14 @@ impl<G: GpuBackend> Bus<G> {
             last_open_bus: 0xFFFF_FFFF,
             clock_cycle: 0,
             sched_sync_pending: false,
+            ram_page_gen: match vec![1u32; CODE_PAGE_COUNT].into_boxed_slice().try_into() {
+                Ok(arr) => arr,
+                Err(_) => unreachable!("page_gen allocation always equals CODE_PAGE_COUNT"),
+            },
+            code_page_bitmap: [0u64; CODE_PAGE_COUNT / 64],
+            ram_gen_epoch: 1,
+            ram_window_gen: 1,
+            pgxp: PgxpMemory::new(),
             gpu,
         }
     }
@@ -521,6 +562,9 @@ impl<G: GpuBackend> Bus<G> {
         self.clock_cycle = snap.clock_cycle;
         self.sched_sync_pending = snap.sched_sync_pending;
         self.exp2_tty_len = 0;
+        self.invalidate_all_ram_pages();
+        self.ram_window_gen = self.ram_window_gen.wrapping_add(1).max(1);
+        self.pgxp.clear();
         Ok(())
     }
 
@@ -575,6 +619,7 @@ impl<G: GpuBackend> Bus<G> {
         if self.dma.finish_spu_dma(&mut self.ram, &mut self.spu) {
             self.latch_irq(3);
         }
+        self.flush_dma_dirty_ram();
         if self.spu.take_irq9() {
             self.latch_irq(9);
         }
@@ -582,7 +627,9 @@ impl<G: GpuBackend> Bus<G> {
 
     /// Resumes one bounded slice of an active `DMA2` (`GPU`) linked-list transfer.
     pub fn step_dma_slice(&mut self) -> Option<u64> {
-        let res = self.dma.step_gpu_linked_list(&self.ram, &mut self.gpu);
+        let res =
+            self.dma
+                .step_gpu_linked_list_with_pgxp(&self.ram, &mut self.gpu, Some(&self.pgxp));
         if res.irq3_pulse {
             self.latch_irq(3);
         }
@@ -595,6 +642,7 @@ impl<G: GpuBackend> Bus<G> {
     /// Handles GPU HBlank start edge, updating Timers 0/1 and latching any triggered timer IRQs.
     pub fn on_hblank_start(&mut self, now_cycle: u64) -> GpuTimingEdges {
         self.clock_cycle = now_cycle;
+        self.gpu.sync_clock(now_cycle);
         let edges = self.gpu.enter_hblank();
         let dot_div = self.gpu.dotclock_divider();
         let is_pal = self.gpu.is_pal();
@@ -611,6 +659,7 @@ impl<G: GpuBackend> Bus<G> {
     /// Handles GPU scanline completion (HBlank end + VBlank transitions), latching `IRQ0` / Timer IRQs.
     pub fn on_scanline_end(&mut self, now_cycle: u64) -> GpuTimingEdges {
         self.clock_cycle = now_cycle;
+        self.gpu.sync_clock(now_cycle);
         let edges = self.gpu.finish_scanline();
         let dot_div = self.gpu.dotclock_divider();
         let is_pal = self.gpu.is_pal();
@@ -705,6 +754,251 @@ impl<G: GpuBackend> Bus<G> {
     #[must_use]
     pub fn ram_mut(&mut self) -> &mut [u8] {
         self.ram.as_mut_slice()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn bios(&self) -> &[u8; BIOS_BYTES] {
+        &self.bios
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn ram_page_gen(&self, page: usize) -> u32 {
+        self.ram_page_gen[page]
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn ram_gen_epoch(&self) -> u64 {
+        self.ram_gen_epoch
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn ram_window_gen(&self) -> u32 {
+        self.ram_window_gen
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn active_ram_window(&self) -> u32 {
+        self.active_ram_window_bytes()
+    }
+
+    #[inline(always)]
+    pub fn register_code_page(&mut self, page: usize) {
+        debug_assert!(page < CODE_PAGE_COUNT);
+        self.code_page_bitmap[page >> 6] |= 1u64 << (page & 63);
+    }
+
+    #[inline(always)]
+    pub fn mark_ram_addr_dirty(&mut self, phys: u32) {
+        let page = ((phys as usize) & (RAM_BYTES - 1)) >> CODE_PAGE_SHIFT;
+        let next = self.ram_page_gen[page].wrapping_add(1);
+        if next == 0 {
+            self.ram_page_gen[page] = 1;
+            self.ram_gen_epoch = self.ram_gen_epoch.wrapping_add(1).max(1);
+        } else {
+            self.ram_page_gen[page] = next;
+        }
+    }
+
+    pub fn invalidate_ram_range(&mut self, phys_start: u32, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let first = ((phys_start as usize) & (RAM_BYTES - 1)) >> CODE_PAGE_SHIFT;
+        let count = len.div_ceil(CODE_PAGE_SIZE).min(CODE_PAGE_COUNT);
+        for i in 0..=count.min(CODE_PAGE_COUNT - 1) {
+            let page = (first + i) & (CODE_PAGE_COUNT - 1);
+            let next = self.ram_page_gen[page].wrapping_add(1);
+            if next == 0 {
+                self.ram_page_gen[page] = 1;
+                self.ram_gen_epoch = self.ram_gen_epoch.wrapping_add(1).max(1);
+            } else {
+                self.ram_page_gen[page] = next;
+            }
+            self.pgxp.invalidate_ram_page(page);
+        }
+    }
+
+    pub fn invalidate_all_ram_pages(&mut self) {
+        for g in self.ram_page_gen.iter_mut() {
+            *g = 1;
+        }
+        self.code_page_bitmap = [0; CODE_PAGE_COUNT / 64];
+        self.ram_gen_epoch = self.ram_gen_epoch.wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    fn flush_dma_dirty_ram(&mut self) {
+        if !self.dma.has_dirty_ram() {
+            return;
+        }
+        let bits = self.dma.take_dirty_ram_pages();
+        for (word_idx, &w) in bits.iter().enumerate() {
+            let mut rem = w;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                let page = word_idx * 64 + bit;
+                let next = self.ram_page_gen[page].wrapping_add(1);
+                if next == 0 {
+                    self.ram_page_gen[page] = 1;
+                    self.ram_gen_epoch = self.ram_gen_epoch.wrapping_add(1).max(1);
+                } else {
+                    self.ram_page_gen[page] = next;
+                }
+                self.pgxp.invalidate_ram_page(page);
+                rem &= rem - 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn ram_mut_ptr(&mut self) -> *mut u8 {
+        self.ram.as_mut_ptr()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn bios_ptr(&self) -> *const u8 {
+        self.bios.as_ptr()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn ram_page_gen_mut_ptr(&mut self) -> *mut u32 {
+        self.ram_page_gen.as_mut_ptr()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn code_page_bitmap_ptr(&self) -> *const u64 {
+        self.code_page_bitmap.as_ptr()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn last_open_bus_mut_ptr(&mut self) -> *mut u32 {
+        &raw mut self.last_open_bus
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn last_open_bus(&self) -> u32 {
+        self.last_open_bus
+    }
+
+    #[inline(always)]
+    pub fn set_last_open_bus(&mut self, val: u32) {
+        self.last_open_bus = val;
+    }
+
+    #[inline(always)]
+    pub fn update_open_bus_lane(&mut self, vaddr: u32, size: u32, val: u32) {
+        match size {
+            1 => {
+                let shift = (vaddr & 3) * 8;
+                self.last_open_bus =
+                    (self.last_open_bus & !(0xFF << shift)) | ((val & 0xFF) << shift);
+            }
+            2 => {
+                let shift = (vaddr & 2) * 8;
+                self.last_open_bus =
+                    (self.last_open_bus & !(0xFFFF << shift)) | ((val & 0xFFFF) << shift);
+            }
+            _ => self.last_open_bus = val,
+        }
+    }
+
+    /// Reads a 32-bit word without mutating `last_open_bus` (for Tier-2/Tier-3 block decoding).
+    #[inline]
+    #[must_use]
+    pub fn peek_code_word(&self, vaddr: u32) -> Option<u32> {
+        if (vaddr & 3) != 0 {
+            return None;
+        }
+        let addr = decode_virtual_addr(vaddr);
+        if addr.segment == Segment::Kseg2 {
+            return None;
+        }
+        if addr.segment == Segment::Kuseg && addr.phys >= 0x2000_0000 {
+            return None;
+        }
+        if addr.phys < self.active_ram_window_bytes() {
+            let off = (addr.phys as usize) & (RAM_BYTES - 4);
+            Some(u32::from_le_bytes([
+                self.ram[off],
+                self.ram[off + 1],
+                self.ram[off + 2],
+                self.ram[off + 3],
+            ]))
+        } else if (0x1FC0_0000..=0x1FC7_FFFF).contains(&addr.phys) {
+            let off = (addr.phys & 0x0007_FFFC) as usize;
+            Some(u32::from_le_bytes([
+                self.bios[off],
+                self.bios[off + 1],
+                self.bios[off + 2],
+                self.bios[off + 3],
+            ]))
+        } else {
+            None
+        }
+    }
+
+    /// Writes a 32-bit word while propagating a PGXP shadow vertex to RAM, Scratchpad, or `GP0`.
+    pub fn write32_with_pgxp(
+        &mut self,
+        vaddr: u32,
+        val: u32,
+        pgxp: PgxpVertex,
+    ) -> Result<u64, BusError> {
+        if !self.pgxp.is_enabled() {
+            return self.write32(vaddr, val);
+        }
+        let addr = decode_virtual_addr(vaddr);
+        if addr.segment != Segment::Kseg2
+            && !(addr.segment == Segment::Kuseg && addr.phys >= 0x2000_0000)
+            && addr.phys == 0x1F80_1810
+        {
+            self.gpu.sync_clock(self.clock_cycle);
+            self.gpu.write_gp0_with_pgxp(val, pgxp);
+            if self.gpu.take_irq_request() {
+                self.latch_irq(1);
+            }
+            return Ok(1);
+        }
+        let cycles = self.write32(vaddr, val)?;
+        if addr.segment != Segment::Kseg2 {
+            if addr.phys < self.active_ram_window_bytes() {
+                self.pgxp.write_ram_word(addr.phys, pgxp);
+            } else if (0x1F80_0000..=0x1F80_03FF).contains(&addr.phys) {
+                self.pgxp.write_scratchpad_word(addr.phys, pgxp);
+            }
+        }
+        Ok(cycles)
+    }
+
+    /// Reads the PGXP shadow vertex associated with a 32-bit word at `vaddr` (after `read32`).
+    #[inline(always)]
+    #[must_use]
+    pub fn read_pgxp_word(&self, vaddr: u32, word: u32) -> PgxpVertex {
+        if !self.pgxp.is_enabled() {
+            return PgxpVertex::INVALID;
+        }
+        let addr = decode_virtual_addr(vaddr);
+        if addr.segment == Segment::Kseg2 {
+            return PgxpVertex::INVALID;
+        }
+        if addr.phys < self.active_ram_window_bytes() {
+            self.pgxp.read_ram_word(addr.phys, word)
+        } else if (0x1F80_0000..=0x1F80_03FF).contains(&addr.phys) {
+            self.pgxp.read_scratchpad_word(addr.phys, word)
+        } else {
+            PgxpVertex::INVALID
+        }
     }
 
     #[inline(always)]
@@ -932,6 +1226,8 @@ impl<G: GpuBackend> Bus<G> {
         match addr.phys {
             p if p < self.active_ram_window_bytes() => {
                 self.ram[(p as usize) & (RAM_BYTES - 1)] = val;
+                self.mark_ram_addr_dirty(p);
+                self.pgxp.invalidate_ram_word(p);
                 Ok(1)
             }
             0x0000_0000..=0x1EFF_FFFF => Err(BusError::UnmappedAddress(vaddr)),
@@ -941,6 +1237,7 @@ impl<G: GpuBackend> Bus<G> {
                     return Err(BusError::Kseg1ScratchpadAccess(vaddr));
                 }
                 self.scratchpad[(addr.phys & 0x3FF) as usize] = val;
+                self.pgxp.invalidate_scratchpad_word(addr.phys);
                 Ok(1)
             }
             0x1F80_0400..=0x1F80_0FFF => Err(BusError::UnmappedAddress(vaddr)),
@@ -987,6 +1284,8 @@ impl<G: GpuBackend> Bus<G> {
             p if p < self.active_ram_window_bytes() => {
                 let off = (p as usize) & (RAM_BYTES - 2);
                 self.ram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+                self.mark_ram_addr_dirty(p);
+                self.pgxp.invalidate_ram_word(p);
                 Ok(1)
             }
             0x0000_0000..=0x1EFF_FFFF => Err(BusError::UnmappedAddress(vaddr)),
@@ -997,6 +1296,7 @@ impl<G: GpuBackend> Bus<G> {
                 }
                 let off = (addr.phys & 0x3FE) as usize;
                 self.scratchpad[off..off + 2].copy_from_slice(&val.to_le_bytes());
+                self.pgxp.invalidate_scratchpad_word(addr.phys);
                 Ok(1)
             }
             0x1F80_0400..=0x1F80_0FFF => Err(BusError::UnmappedAddress(vaddr)),
@@ -1029,6 +1329,8 @@ impl<G: GpuBackend> Bus<G> {
             p if p < self.active_ram_window_bytes() => {
                 let off = (p as usize) & (RAM_BYTES - 4);
                 self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                self.mark_ram_addr_dirty(p);
+                self.pgxp.invalidate_ram_word(p);
                 Ok(1)
             }
             0x0000_0000..=0x1EFF_FFFF => Err(BusError::UnmappedAddress(vaddr)),
@@ -1039,6 +1341,7 @@ impl<G: GpuBackend> Bus<G> {
                 }
                 let off = (addr.phys & 0x3FC) as usize;
                 self.scratchpad[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                self.pgxp.invalidate_scratchpad_word(addr.phys);
                 Ok(1)
             }
             0x1F80_0400..=0x1F80_0FFF => Err(BusError::UnmappedAddress(vaddr)),
@@ -1136,7 +1439,10 @@ impl<G: GpuBackend> Bus<G> {
             0x1F80_10F4 => self.dma.dicr(),
             0x1F80_1100..=0x1F80_112F => self.read_timer16(phys) as u32,
             0x1F80_1810 => self.gpu.read_gpuread(),
-            0x1F80_1814 => self.gpu.read_gpustat(),
+            0x1F80_1814 => {
+                self.gpu.sync_clock(self.clock_cycle);
+                self.gpu.read_gpustat()
+            }
             0x1F80_1820 => self.mdec.read_data(),
             0x1F80_1824 => self.mdec.read_status(),
             0x1F80_1C00..=0x1F80_1FFF => {
@@ -1226,13 +1532,21 @@ impl<G: GpuBackend> Bus<G> {
                 self.sio0.write_tx(val as u8, self.clock_cycle);
                 self.sched_sync_pending = true;
             }
-            0x1F80_1060 => self.ram_size_reg = val,
+            0x1F80_1060 => {
+                let old_win = self.active_ram_window_bytes();
+                self.ram_size_reg = val;
+                if self.active_ram_window_bytes() != old_win {
+                    self.ram_window_gen = self.ram_window_gen.wrapping_add(1).max(1);
+                }
+            }
             0x1F80_1070 => self.i_stat &= val as u16,
             0x1F80_1074 => self.i_mask = (val as u16) & 0x07FF,
             0x1F80_1080..=0x1F80_10EF => {
                 let ch = ((phys - 0x1F80_1080) >> 4) as usize;
                 if ch == 4 {
                     self.spu.catch_up(self.clock_cycle);
+                } else if ch == 2 {
+                    self.gpu.sync_clock(self.clock_cycle);
                 }
                 let mut dev = DmaDevices {
                     ram: &mut self.ram,
@@ -1241,7 +1555,14 @@ impl<G: GpuBackend> Bus<G> {
                     cdrom: &mut self.cdrom,
                     mdec: &mut self.mdec,
                 };
-                let res = self.dma.write_channel(ch, (phys >> 2) & 3, val, &mut dev);
+                let res = self.dma.write_channel_with_pgxp(
+                    ch,
+                    (phys >> 2) & 3,
+                    val,
+                    &mut dev,
+                    Some(&self.pgxp),
+                );
+                self.flush_dma_dirty_ram();
                 if res.irq3_pulse {
                     self.latch_irq(3);
                 }
@@ -1260,6 +1581,7 @@ impl<G: GpuBackend> Bus<G> {
             }
             0x1F80_10F0 => {
                 self.spu.catch_up(self.clock_cycle);
+                self.gpu.sync_clock(self.clock_cycle);
                 let mut dev = DmaDevices {
                     ram: &mut self.ram,
                     gpu: &mut self.gpu,
@@ -1267,7 +1589,10 @@ impl<G: GpuBackend> Bus<G> {
                     cdrom: &mut self.cdrom,
                     mdec: &mut self.mdec,
                 };
-                let res = self.dma.write_dpcr(val, &mut dev);
+                let res = self
+                    .dma
+                    .write_dpcr_with_pgxp(val, &mut dev, Some(&self.pgxp));
+                self.flush_dma_dirty_ram();
                 if res.irq3_pulse {
                     self.latch_irq(3);
                 }
@@ -1291,6 +1616,7 @@ impl<G: GpuBackend> Bus<G> {
             }
             0x1F80_1100..=0x1F80_112F => self.write_timer16(phys, val as u16),
             0x1F80_1810 => {
+                self.gpu.sync_clock(self.clock_cycle);
                 self.gpu.write_gp0(val);
                 if self.gpu.take_irq_request() {
                     self.latch_irq(1);
@@ -1302,6 +1628,7 @@ impl<G: GpuBackend> Bus<G> {
                 if self.dma.pump_mdec_out(&mut self.ram, &mut self.mdec) {
                     self.latch_irq(3);
                 }
+                self.flush_dma_dirty_ram();
                 if (self.mdec.read_status() & (1 << 29)) != 0 {
                     self.sched_sync_pending = true;
                 }

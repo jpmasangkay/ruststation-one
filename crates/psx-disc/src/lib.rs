@@ -1,11 +1,13 @@
 //! Host CD-ROM image loaders (`BIN/CUE`, `ISO`, `CHD v5`, `M3U`, and `.sbi` LibCrypt sidecars)
 //! implementing `psx_core::disc::DiscSource`.
 
+pub mod async_reader;
 pub mod chd_disc;
 pub mod cue;
 pub mod m3u;
 pub mod sbi;
 
+pub use async_reader::AsyncDiscReader;
 pub use chd_disc::ChdDisc;
 pub use cue::{CueDisc, IsoDisc};
 pub use m3u::DiscSet;
@@ -39,6 +41,12 @@ pub fn open_disc_set(path: &Path) -> Result<(DiscSet, Box<dyn DiscSource>), Stri
     let set = DiscSet::from_path(path)?;
     let disc = set.open_current()?;
     Ok((set, disc))
+}
+
+/// Opens a `.cue`, `.iso`, `.chd`, `.bin`, or `.m3u` disc set wrapped in `AsyncDiscReader`.
+pub fn open_disc_set_async(path: &Path) -> Result<(DiscSet, Box<dyn DiscSource>), String> {
+    let (set, disc) = open_disc_set(path)?;
+    Ok((set, Box::new(AsyncDiscReader::new(disc))))
 }
 
 #[cfg(test)]

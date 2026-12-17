@@ -104,6 +104,13 @@ impl Cop0 {
         (self.sr & (1 << 22)) != 0
     }
 
+    /// Returns `true` when hardware `BPC`/`BDA` debug breakpoints master-enable (`DCIC.23`) is set.
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_breakpoints_enabled(&self) -> bool {
+        (self.dcic & (1 << 23)) != 0
+    }
+
     /// Returns `true` if coprocessor `cop_num` (`0..=3`) is accessible in the current mode.
     #[inline(always)]
     #[must_use]

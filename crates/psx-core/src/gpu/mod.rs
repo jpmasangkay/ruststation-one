@@ -1,6 +1,8 @@
+pub mod cmd_log;
 pub mod display;
 pub mod raster;
 
+pub use cmd_log::{Gp0Command, Gp0CommandLog, HwVertex, MAX_CMD_LOG_LEN, VramRect};
 pub use display::{
     DisplayDepth, DisplayInfo, DisplayStandard, VRAM_HEIGHT, VRAM_PIXELS, VRAM_WIDTH, crc32_bytes,
     rgb555_to_rgba8, scanout_display_rgba8, scanout_vram_rgba8,
@@ -8,6 +10,7 @@ pub use display::{
 pub use raster::{DITHER_MATRIX, DrawEnv, DrawFlags, TextureDepth, Vertex};
 
 use crate::bus::GpuBackend;
+use crate::pgxp::PgxpVertex;
 use crate::scheduler::MASTER_CLOCK_HZ;
 use alloc::boxed::Box;
 use alloc::vec;
@@ -115,8 +118,10 @@ fn alloc_boxed_vram() -> Box<[u16; VRAM_PIXELS]> {
 pub struct SoftwareGpu {
     vram: Box<[u16; VRAM_PIXELS]>,
     fifo: [u32; GP0_FIFO_CAPACITY],
+    fifo_pgxp: [PgxpVertex; GP0_FIFO_CAPACITY],
     fifo_len: usize,
     gp0_state: Gp0State,
+    polyline_prev_pgxp: PgxpVertex,
     vram_to_cpu: Option<VramTransfer>,
     gpuread_latch: u32,
 
@@ -157,6 +162,15 @@ pub struct SoftwareGpu {
     in_vblank: bool,
     /// Fractional remainder (`0..GPU_CLOCK_HZ`) for drift-free GPU-to-CPU cycle conversion.
     cpu_cycle_frac: u64,
+
+    // Phase 4: Hardware renderer command log, PGXP 2D bypass, and bounded draw-busy timing
+    cmd_log: Gp0CommandLog,
+    cmd_log_enabled: bool,
+    skip_raster: bool,
+    pgxp_disable_2d: bool,
+    active_upload_start: Option<u32>,
+    clock_cycle: u64,
+    draw_busy_until: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,8 +224,10 @@ impl SoftwareGpu {
         let mut gpu = Self {
             vram: alloc_boxed_vram(),
             fifo: [0; GP0_FIFO_CAPACITY],
+            fifo_pgxp: [PgxpVertex::INVALID; GP0_FIFO_CAPACITY],
             fifo_len: 0,
             gp0_state: Gp0State::Idle,
+            polyline_prev_pgxp: PgxpVertex::INVALID,
             vram_to_cpu: None,
             gpuread_latch: 0,
             env: DrawEnv::default(),
@@ -243,6 +259,13 @@ impl SoftwareGpu {
             in_hblank: false,
             in_vblank: true,
             cpu_cycle_frac: 0,
+            cmd_log: Gp0CommandLog::new(),
+            cmd_log_enabled: false,
+            skip_raster: false,
+            pgxp_disable_2d: false,
+            active_upload_start: None,
+            clock_cycle: 0,
+            draw_busy_until: 0,
         };
         gpu.soft_reset();
         gpu
@@ -251,7 +274,11 @@ impl SoftwareGpu {
     /// Executes `GP1(00h)` Soft Reset (preserves VRAM contents, resets control/drawing state).
     pub fn soft_reset(&mut self) {
         self.fifo_len = 0;
+        self.fifo_pgxp.fill(PgxpVertex::INVALID);
         self.gp0_state = Gp0State::Idle;
+        self.polyline_prev_pgxp = PgxpVertex::INVALID;
+        self.active_upload_start = None;
+        self.draw_busy_until = 0;
         self.vram_to_cpu = None;
         self.irq_active = false;
         self.irq_edge_pending = false;
@@ -293,6 +320,54 @@ impl SoftwareGpu {
     #[must_use]
     pub fn vram_mut(&mut self) -> &mut [u16; VRAM_PIXELS] {
         &mut self.vram
+    }
+
+    #[inline(always)]
+    pub fn set_cmd_log_enabled(&mut self, enabled: bool) {
+        self.cmd_log_enabled = enabled;
+        if !enabled {
+            self.cmd_log.clear();
+            self.cmd_log.pending_readback = None;
+            self.active_upload_start = None;
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_skip_raster(&mut self, skip: bool) {
+        self.skip_raster = skip;
+    }
+
+    #[inline(always)]
+    pub fn set_pgxp_disable_2d(&mut self, disable: bool) {
+        self.pgxp_disable_2d = disable;
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn cmd_log(&self) -> &Gp0CommandLog {
+        &self.cmd_log
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn cmd_log_mut(&mut self) -> &mut Gp0CommandLog {
+        &mut self.cmd_log
+    }
+
+    #[inline(always)]
+    pub fn take_pending_readback(&mut self) -> Option<VramRect> {
+        self.cmd_log.pending_readback.take()
+    }
+
+    #[inline(always)]
+    fn record_draw_busy(&mut self, work_units: u64) {
+        if self.clock_cycle > 0 && work_units > 0 {
+            let ticks = (work_units / 16).clamp(2, 2_048);
+            self.draw_busy_until = self
+                .draw_busy_until
+                .max(self.clock_cycle)
+                .saturating_add(ticks);
+        }
     }
 
     #[inline(always)]
@@ -486,6 +561,7 @@ impl SoftwareGpu {
         if self.scanline >= total {
             self.scanline = 0;
             self.odd_field = !self.odd_field;
+            self.draw_busy_until = 0;
             edges.frame_complete = true;
         }
 
@@ -564,11 +640,28 @@ impl SoftwareGpu {
         }
     }
 
-    fn push_gp0_word(&mut self, word: u32) {
+    fn push_gp0_word(&mut self, word: u32, pgxp: PgxpVertex) {
         match self.gp0_state {
             Gp0State::CpuToVram(mut xfer) => {
                 self.write_cpu_to_vram_word(&mut xfer, word);
                 self.gp0_state = if xfer.remaining_pixels == 0 {
+                    if let Some(start) = self.active_upload_start.take()
+                        && self.cmd_log_enabled
+                    {
+                        let len = (self.cmd_log.upload_pixels.len() as u32).saturating_sub(start);
+                        self.cmd_log.push(Gp0Command::CpuToVramUpload {
+                            rect: VramRect {
+                                x: xfer.x,
+                                y: xfer.y,
+                                w: xfer.w,
+                                h: xfer.h,
+                            },
+                            data_offset: start,
+                            data_len: len,
+                            force_mask_bit: self.env.force_mask_bit,
+                            check_mask_bit: self.env.check_mask_bit,
+                        });
+                    }
                     Gp0State::Idle
                 } else {
                     Gp0State::CpuToVram(xfer)
@@ -599,6 +692,7 @@ impl SoftwareGpu {
                     expecting_color = false;
                 } else if !has_prev_vertex {
                     prev_vertex = word;
+                    self.polyline_prev_pgxp = pgxp;
                     prev_color = color0;
                     has_prev_vertex = true;
                     expecting_color = gouraud;
@@ -611,31 +705,55 @@ impl SoftwareGpu {
                     } else {
                         (r0, g0, b0)
                     };
-                    raster::draw_line(
-                        &mut self.vram,
-                        &self.env,
-                        Vertex {
-                            x: x0,
-                            y: y0,
-                            r: r0,
-                            g: g0,
-                            b: b0,
-                            u: 0,
-                            v: 0,
-                        },
-                        Vertex {
-                            x: x1,
-                            y: y1,
-                            r: r1,
-                            g: g1,
-                            b: b1,
-                            u: 0,
-                            v: 0,
-                        },
-                        gouraud,
-                        semi_transparent,
-                    );
+                    if self.cmd_log_enabled {
+                        self.emit_log_line(
+                            x0,
+                            y0,
+                            r0,
+                            g0,
+                            b0,
+                            prev_vertex,
+                            self.polyline_prev_pgxp,
+                            x1,
+                            y1,
+                            r1,
+                            g1,
+                            b1,
+                            word,
+                            pgxp,
+                            gouraud,
+                            semi_transparent,
+                        );
+                    }
+                    if !self.skip_raster {
+                        raster::draw_line(
+                            &mut self.vram,
+                            &self.env,
+                            Vertex {
+                                x: x0,
+                                y: y0,
+                                r: r0,
+                                g: g0,
+                                b: b0,
+                                u: 0,
+                                v: 0,
+                            },
+                            Vertex {
+                                x: x1,
+                                y: y1,
+                                r: r1,
+                                g: g1,
+                                b: b1,
+                                u: 0,
+                                v: 0,
+                            },
+                            gouraud,
+                            semi_transparent,
+                        );
+                    }
+                    self.record_draw_busy(u64::from(x1.abs_diff(x0).max(y1.abs_diff(y0))));
                     prev_vertex = word;
+                    self.polyline_prev_pgxp = pgxp;
                     if gouraud {
                         prev_color = next_color;
                         expecting_color = true;
@@ -674,6 +792,7 @@ impl SoftwareGpu {
 
                 let expected = Self::gp0_word_count(cmd);
                 self.fifo[0] = word;
+                self.fifo_pgxp[0] = pgxp;
                 self.fifo_len = 1;
                 if expected <= 1 {
                     self.execute_gp0_fifo();
@@ -684,6 +803,7 @@ impl SoftwareGpu {
             Gp0State::Collecting { expected } => {
                 debug_assert!(self.fifo_len < GP0_FIFO_CAPACITY);
                 self.fifo[self.fifo_len] = word;
+                self.fifo_pgxp[self.fifo_len] = pgxp;
                 self.fifo_len += 1;
                 if self.fifo_len >= expected {
                     self.gp0_state = Gp0State::Idle;
@@ -694,10 +814,14 @@ impl SoftwareGpu {
     }
 
     fn write_cpu_to_vram_word(&mut self, xfer: &mut VramTransfer, word: u32) {
+        let log_pixels = self.cmd_log_enabled && self.active_upload_start.is_some();
         for half in [word as u16, (word >> 16) as u16] {
             let Some(idx) = xfer.next_vram_index() else {
                 break;
             };
+            if log_pixels {
+                self.cmd_log.upload_pixels.push(half);
+            }
             if self.env.check_mask_bit && (self.vram[idx] & 0x8000) != 0 {
                 continue;
             }
@@ -728,13 +852,27 @@ impl SoftwareGpu {
                 let w = (((w2 & 0x3FF) + 0x0F) & !0x0F) as usize;
                 let h = ((w2 >> 16) & 0x1FF) as usize;
 
-                for dy in 0..h {
-                    let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
-                    for dx in 0..w {
-                        let col = (x0 + dx) & (VRAM_WIDTH - 1);
-                        self.vram[row + col] = color15;
+                if self.cmd_log_enabled && w > 0 && h > 0 {
+                    self.cmd_log.push(Gp0Command::FillRect {
+                        x: x0 as u16,
+                        y: y0 as u16,
+                        w: w as u16,
+                        h: h as u16,
+                        r5: r5 as u8,
+                        g5: g5 as u8,
+                        b5: b5 as u8,
+                    });
+                }
+                if !self.skip_raster {
+                    for dy in 0..h {
+                        let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                        for dx in 0..w {
+                            let col = (x0 + dx) & (VRAM_WIDTH - 1);
+                            self.vram[row + col] = color15;
+                        }
                     }
                 }
+                self.record_draw_busy((w as u64).saturating_mul(h as u64) / 2);
             }
             // Interrupt Request (IRQ1)
             0x1F => {
@@ -759,27 +897,53 @@ impl SoftwareGpu {
                 let h = (((((self.fifo[3] >> 16) & 0x1FF).wrapping_sub(1)) & 0x1FF) + 1) as usize;
                 let force_mask = if self.env.force_mask_bit { 0x8000 } else { 0 };
 
-                for dy in 0..h {
-                    let sy = ((src_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
-                    let ty = ((dst_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
-                    for dx in 0..w {
-                        let px = self.vram[sy + ((src_x + dx) & (VRAM_WIDTH - 1))];
-                        let dst_idx = ty + ((dst_x + dx) & (VRAM_WIDTH - 1));
-                        if self.env.check_mask_bit && (self.vram[dst_idx] & 0x8000) != 0 {
-                            continue;
+                if self.cmd_log_enabled {
+                    self.cmd_log.push(Gp0Command::VramBlit {
+                        src_x: src_x as u16,
+                        src_y: src_y as u16,
+                        dst_x: dst_x as u16,
+                        dst_y: dst_y as u16,
+                        w: w as u16,
+                        h: h as u16,
+                        force_mask_bit: self.env.force_mask_bit,
+                        check_mask_bit: self.env.check_mask_bit,
+                    });
+                }
+                if !self.skip_raster {
+                    for dy in 0..h {
+                        let sy = ((src_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                        let ty = ((dst_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                        for dx in 0..w {
+                            let px = self.vram[sy + ((src_x + dx) & (VRAM_WIDTH - 1))];
+                            let dst_idx = ty + ((dst_x + dx) & (VRAM_WIDTH - 1));
+                            if self.env.check_mask_bit && (self.vram[dst_idx] & 0x8000) != 0 {
+                                continue;
+                            }
+                            self.vram[dst_idx] = px | force_mask;
                         }
-                        self.vram[dst_idx] = px | force_mask;
                     }
                 }
+                self.record_draw_busy((w as u64).saturating_mul(h as u64));
             }
             // CPU-to-VRAM Image Transfer
             0xA0..=0xBF => {
                 let xfer = VramTransfer::new(self.fifo[1], self.fifo[2]);
+                if self.cmd_log_enabled {
+                    self.active_upload_start = Some(self.cmd_log.upload_pixels.len() as u32);
+                }
                 self.gp0_state = Gp0State::CpuToVram(xfer);
             }
             // VRAM-to-CPU Image Transfer
             0xC0..=0xDF => {
                 let xfer = VramTransfer::new(self.fifo[1], self.fifo[2]);
+                if self.cmd_log_enabled {
+                    self.cmd_log.pending_readback = Some(VramRect {
+                        x: xfer.x,
+                        y: xfer.y,
+                        w: xfer.w,
+                        h: xfer.h,
+                    });
+                }
                 self.vram_to_cpu = Some(xfer);
             }
             // Draw Mode Setting (`GP0(E1h)`)
@@ -819,6 +983,104 @@ impl SoftwareGpu {
         }
     }
 
+    fn build_hw_triangle(
+        &self,
+        verts: [Vertex; 3],
+        words: [u32; 3],
+        pgxps: [PgxpVertex; 3],
+    ) -> [HwVertex; 3] {
+        let all_valid = (0..3).all(|i| pgxps[i].matches_word(words[i]));
+        let use_pgxp = if all_valid {
+            if self.pgxp_disable_2d {
+                let z_min = pgxps[0].z.min(pgxps[1].z).min(pgxps[2].z);
+                let z_max = pgxps[0].z.max(pgxps[1].z).max(pgxps[2].z);
+                (z_max - z_min) >= 1e-3
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        let ox = self.env.offset_x as f32;
+        let oy = self.env.offset_y as f32;
+        let mut out = [HwVertex::default(); 3];
+        for i in 0..3 {
+            let (x, y, w, pv) = if use_pgxp {
+                (pgxps[i].x + ox, pgxps[i].y + oy, pgxps[i].z.max(1.0), true)
+            } else {
+                (verts[i].x as f32, verts[i].y as f32, 1.0, false)
+            };
+            out[i] = HwVertex {
+                x,
+                y,
+                w,
+                r: verts[i].r,
+                g: verts[i].g,
+                b: verts[i].b,
+                u: verts[i].u,
+                v: verts[i].v,
+                pgxp_valid: pv,
+            };
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_log_line(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        r0: u8,
+        g0: u8,
+        b0: u8,
+        w0: u32,
+        p0: PgxpVertex,
+        x1: i32,
+        y1: i32,
+        r1: u8,
+        g1: u8,
+        b1: u8,
+        w1: u32,
+        p1: PgxpVertex,
+        gouraud: bool,
+        semi_transparent: bool,
+    ) {
+        if (x1 - x0).abs() >= 1024 || (y1 - y0).abs() >= 512 {
+            return;
+        }
+        let use_pgxp = p0.matches_word(w0) && p1.matches_word(w1);
+        let ox = self.env.offset_x as f32;
+        let oy = self.env.offset_y as f32;
+        let v0 = HwVertex {
+            x: if use_pgxp { p0.x + ox } else { x0 as f32 },
+            y: if use_pgxp { p0.y + oy } else { y0 as f32 },
+            w: 1.0,
+            r: r0,
+            g: g0,
+            b: b0,
+            u: 0,
+            v: 0,
+            pgxp_valid: use_pgxp,
+        };
+        let v1 = HwVertex {
+            x: if use_pgxp { p1.x + ox } else { x1 as f32 },
+            y: if use_pgxp { p1.y + oy } else { y1 as f32 },
+            w: 1.0,
+            r: r1,
+            g: g1,
+            b: b1,
+            u: 0,
+            v: 0,
+            pgxp_valid: use_pgxp,
+        };
+        self.cmd_log.push(Gp0Command::Line {
+            verts: [v0, v1],
+            env: self.env,
+            gouraud,
+            semi_transparent,
+        });
+    }
+
     fn exec_gp0_polygon(&mut self, cmd: u8) {
         let gouraud = (cmd & 0x10) != 0;
         let quad = (cmd & 0x08) != 0;
@@ -828,13 +1090,15 @@ impl SoftwareGpu {
 
         let count = if quad { 4 } else { 3 };
         let mut verts = [Vertex::default(); 4];
+        let mut vert_words = [0u32; 4];
+        let mut vert_pgxp = [PgxpVertex::INVALID; 4];
         let mut clut_u16 = 0u16;
         let mut texpage_u16 = 0u16;
 
         let (flat_r, flat_g, flat_b) = raster::decode_rgb8(self.fifo[0]);
         let mut idx = 0usize;
 
-        for (i, vert) in verts.iter_mut().take(count).enumerate() {
+        for i in 0..count {
             let (r, g, b) = if gouraud {
                 let c = raster::decode_rgb8(self.fifo[idx]);
                 idx += 1;
@@ -846,7 +1110,10 @@ impl SoftwareGpu {
                 (flat_r, flat_g, flat_b)
             };
 
-            let (x, y) = raster::decode_vertex_xy(self.fifo[idx], &self.env);
+            let vw = self.fifo[idx];
+            vert_words[i] = vw;
+            vert_pgxp[i] = self.fifo_pgxp[idx];
+            let (x, y) = raster::decode_vertex_xy(vw, &self.env);
             idx += 1;
 
             let (u, v) = if textured {
@@ -862,7 +1129,7 @@ impl SoftwareGpu {
                 (0, 0)
             };
 
-            *vert = Vertex {
+            verts[i] = Vertex {
                 x,
                 y,
                 r,
@@ -886,67 +1153,141 @@ impl SoftwareGpu {
             raw_texture,
         };
 
-        if quad {
-            raster::draw_quad(
-                &mut self.vram,
-                &self.env,
-                verts[0],
-                verts[1],
-                verts[2],
-                verts[3],
-                flags,
-                clut,
-            );
-        } else {
-            raster::draw_triangle(
-                &mut self.vram,
-                &self.env,
-                verts[0],
-                verts[1],
-                verts[2],
-                flags,
-                clut,
-            );
+        if self.cmd_log_enabled {
+            let mut emit_tri = |a: usize, b: usize, c: usize| {
+                let min_x = verts[a].x.min(verts[b].x).min(verts[c].x);
+                let max_x = verts[a].x.max(verts[b].x).max(verts[c].x);
+                let min_y = verts[a].y.min(verts[b].y).min(verts[c].y);
+                let max_y = verts[a].y.max(verts[b].y).max(verts[c].y);
+                if (max_x - min_x) >= 1024 || (max_y - min_y) >= 512 {
+                    return;
+                }
+                let hw = self.build_hw_triangle(
+                    [verts[a], verts[b], verts[c]],
+                    [vert_words[a], vert_words[b], vert_words[c]],
+                    [vert_pgxp[a], vert_pgxp[b], vert_pgxp[c]],
+                );
+                self.cmd_log.push(Gp0Command::Triangle {
+                    verts: hw,
+                    env: self.env,
+                    flags,
+                    clut_x: clut.0 as u16,
+                    clut_y: clut.1 as u16,
+                });
+            };
+            emit_tri(0, 1, 2);
+            if quad {
+                emit_tri(1, 2, 3);
+            }
         }
+
+        if !self.skip_raster {
+            if quad {
+                raster::draw_quad(
+                    &mut self.vram,
+                    &self.env,
+                    verts[0],
+                    verts[1],
+                    verts[2],
+                    verts[3],
+                    flags,
+                    clut,
+                );
+            } else {
+                raster::draw_triangle(
+                    &mut self.vram,
+                    &self.env,
+                    verts[0],
+                    verts[1],
+                    verts[2],
+                    flags,
+                    clut,
+                );
+            }
+        }
+        let span_x = verts[..count]
+            .iter()
+            .map(|v| v.x)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(verts[..count].iter().map(|v| v.x).min().unwrap_or(0))
+            .clamp(0, 1024) as u64;
+        let span_y = verts[..count]
+            .iter()
+            .map(|v| v.y)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(verts[..count].iter().map(|v| v.y).min().unwrap_or(0))
+            .clamp(0, 512) as u64;
+        self.record_draw_busy(span_x.saturating_mul(span_y) / 2);
     }
 
     fn exec_gp0_single_line(&mut self, cmd: u8) {
         let gouraud = (cmd & 0x10) != 0;
         let semi_transparent = (cmd & 0x02) != 0;
         let (r0, g0, b0) = raster::decode_rgb8(self.fifo[0]);
-        let (x0, y0) = raster::decode_vertex_xy(self.fifo[1], &self.env);
-        let (r1, g1, b1, x1, y1) = if gouraud {
+        let w0 = self.fifo[1];
+        let p0 = self.fifo_pgxp[1];
+        let (x0, y0) = raster::decode_vertex_xy(w0, &self.env);
+        let (r1, g1, b1, x1, y1, w1, p1) = if gouraud {
             let (r, g, b) = raster::decode_rgb8(self.fifo[2]);
-            let (x, y) = raster::decode_vertex_xy(self.fifo[3], &self.env);
-            (r, g, b, x, y)
+            let w = self.fifo[3];
+            let p = self.fifo_pgxp[3];
+            let (x, y) = raster::decode_vertex_xy(w, &self.env);
+            (r, g, b, x, y, w, p)
         } else {
-            let (x, y) = raster::decode_vertex_xy(self.fifo[2], &self.env);
-            (r0, g0, b0, x, y)
+            let w = self.fifo[2];
+            let p = self.fifo_pgxp[2];
+            let (x, y) = raster::decode_vertex_xy(w, &self.env);
+            (r0, g0, b0, x, y, w, p)
         };
-        raster::draw_line(
-            &mut self.vram,
-            &self.env,
-            Vertex {
-                x: x0,
-                y: y0,
-                r: r0,
-                g: g0,
-                b: b0,
-                u: 0,
-                v: 0,
-            },
-            Vertex {
-                x: x1,
-                y: y1,
-                r: r1,
-                g: g1,
-                b: b1,
-                u: 0,
-                v: 0,
-            },
-            gouraud,
-            semi_transparent,
-        );
+        if self.cmd_log_enabled {
+            self.emit_log_line(
+                x0,
+                y0,
+                r0,
+                g0,
+                b0,
+                w0,
+                p0,
+                x1,
+                y1,
+                r1,
+                g1,
+                b1,
+                w1,
+                p1,
+                gouraud,
+                semi_transparent,
+            );
+        }
+        if !self.skip_raster {
+            raster::draw_line(
+                &mut self.vram,
+                &self.env,
+                Vertex {
+                    x: x0,
+                    y: y0,
+                    r: r0,
+                    g: g0,
+                    b: b0,
+                    u: 0,
+                    v: 0,
+                },
+                Vertex {
+                    x: x1,
+                    y: y1,
+                    r: r1,
+                    g: g1,
+                    b: b1,
+                    u: 0,
+                    v: 0,
+                },
+                gouraud,
+                semi_transparent,
+            );
+        }
+        self.record_draw_busy(u64::from(x1.abs_diff(x0).max(y1.abs_diff(y0))));
     }
 
     fn exec_gp0_rect(&mut self, cmd: u8) {
@@ -988,22 +1329,42 @@ impl SoftwareGpu {
             semi_transparent,
             raw_texture,
         };
-        raster::draw_rect(
-            &mut self.vram,
-            &self.env,
-            x0,
-            y0,
-            width,
-            height,
-            r,
-            g,
-            b,
-            u0,
-            v0,
-            flags,
-            clut_x,
-            clut_y,
-        );
+        if self.cmd_log_enabled && width > 0 && height > 0 {
+            self.cmd_log.push(Gp0Command::Rect {
+                x: x0 as i16,
+                y: y0 as i16,
+                w: width as i16,
+                h: height as i16,
+                r,
+                g,
+                b,
+                u: u0,
+                v: v0,
+                env: self.env,
+                flags,
+                clut_x: clut_x as u16,
+                clut_y: clut_y as u16,
+            });
+        }
+        if !self.skip_raster {
+            raster::draw_rect(
+                &mut self.vram,
+                &self.env,
+                x0,
+                y0,
+                width,
+                height,
+                r,
+                g,
+                b,
+                u0,
+                v0,
+                flags,
+                clut_x,
+                clut_y,
+            );
+        }
+        self.record_draw_busy((width.max(0) as u64).saturating_mul(height.max(0) as u64));
     }
 }
 
@@ -1055,7 +1416,8 @@ impl GpuBackend for SoftwareGpu {
         st |= u32::from(self.display_disabled) << 23;
         st |= u32::from(self.irq_active) << 24;
 
-        let ready_cmd = matches!(self.gp0_state, Gp0State::Idle);
+        let ready_cmd =
+            matches!(self.gp0_state, Gp0State::Idle) && self.clock_cycle >= self.draw_busy_until;
         let ready_vram_to_cpu = self.vram_to_cpu.is_some();
         let ready_dma_block = true;
 
@@ -1085,7 +1447,19 @@ impl GpuBackend for SoftwareGpu {
     }
 
     fn write_gp0(&mut self, word: u32) {
-        self.push_gp0_word(word);
+        self.push_gp0_word(word, PgxpVertex::INVALID);
+    }
+
+    fn write_gp0_with_pgxp(&mut self, word: u32, pgxp: PgxpVertex) {
+        self.push_gp0_word(word, pgxp);
+    }
+
+    fn sync_clock(&mut self, now_cycle: u64) {
+        self.clock_cycle = now_cycle;
+    }
+
+    fn set_pgxp_disable_2d(&mut self, disable: bool) {
+        self.pgxp_disable_2d = disable;
     }
 
     fn write_gp1(&mut self, word: u32) {
@@ -1096,7 +1470,10 @@ impl GpuBackend for SoftwareGpu {
             // Reset Command Buffer
             0x01 => {
                 self.fifo_len = 0;
+                self.fifo_pgxp.fill(PgxpVertex::INVALID);
                 self.gp0_state = Gp0State::Idle;
+                self.active_upload_start = None;
+                self.draw_busy_until = 0;
                 self.vram_to_cpu = None;
             }
             // Acknowledge GPU Interrupt (`IRQ1`)
@@ -1297,6 +1674,12 @@ impl GpuBackend for SoftwareGpu {
         self.in_hblank = snap.in_hblank;
         self.in_vblank = snap.in_vblank;
         self.cpu_cycle_frac = snap.cpu_cycle_frac;
+        self.fifo_pgxp.fill(PgxpVertex::INVALID);
+        self.polyline_prev_pgxp = PgxpVertex::INVALID;
+        self.active_upload_start = None;
+        self.draw_busy_until = 0;
+        self.cmd_log.clear();
+        self.cmd_log.pending_readback = None;
         Ok(())
     }
 

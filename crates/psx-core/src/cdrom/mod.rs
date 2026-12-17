@@ -137,6 +137,13 @@ pub struct CdRom {
     pending_cmd_delay: Option<u64>,
     pending_sector_delay: Option<u64>,
     cancel_sector_event: bool,
+
+    /// Configurable data-only CD-ROM read speedup multiplier (`1..=10`; never applied to XA/CD-DA).
+    read_speedup: u8,
+    /// GameDB flag suppressing data speedup while streaming interleaved XA/STR real-time sectors.
+    disable_speedup_on_xa_str: bool,
+    /// Latched while the current read stream is delivering XA/STR real-time sectors.
+    xa_str_stream_active: bool,
 }
 
 /// Serializable snapshot of `CdRom` state (excludes host `DiscSource` file handles).
@@ -238,7 +245,28 @@ impl CdRom {
             pending_cmd_delay: None,
             pending_sector_delay: None,
             cancel_sector_event: false,
+            read_speedup: 1,
+            disable_speedup_on_xa_str: false,
+            xa_str_stream_active: false,
         }
+    }
+
+    /// Configures data-only CD-ROM read speedup (`1..=10`). Never accelerates XA-ADPCM or CD-DA.
+    #[inline]
+    pub fn set_read_speedup(&mut self, speedup: u8) {
+        self.read_speedup = speedup.clamp(1, 10);
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn read_speedup(&self) -> u8 {
+        self.read_speedup
+    }
+
+    /// Suppresses data read speedup during interleaved XA/STR streams (from GameDB).
+    #[inline]
+    pub fn set_disable_speedup_on_xa_str(&mut self, disable: bool) {
+        self.disable_speedup_on_xa_str = disable;
     }
 
     /// Inserts a disc before boot (lid closed cleanly, no shell-open latch).
@@ -260,6 +288,7 @@ impl CdRom {
         self.shell_open_latch = true;
         self.motor_on = false;
         self.xa_playing = false;
+        self.xa_str_stream_active = false;
         self.drive_state = DriveState::Idle;
         self.cancel_sector_event = true;
         self.pending_sector_delay = None;
@@ -335,11 +364,27 @@ impl CdRom {
     }
 
     #[inline]
-    fn sector_period_cycles(&self) -> u64 {
+    fn base_sector_period_cycles(&self) -> u64 {
         if (self.mode & 0x80) != 0 {
             CDROM_CYCLES_PER_SECTOR_2X
         } else {
             CDROM_CYCLES_PER_SECTOR_1X
+        }
+    }
+
+    #[inline]
+    fn sector_period_cycles(&self, allow_speedup: bool) -> u64 {
+        let base = self.base_sector_period_cycles();
+        let xa_mode_on = (self.mode & 0x40) != 0;
+        let suppressed = !allow_speedup
+            || self.read_speedup <= 1
+            || self.drive_state != DriveState::Reading
+            || self.xa_playing
+            || (self.disable_speedup_on_xa_str && (self.xa_str_stream_active || xa_mode_on));
+        if suppressed {
+            base
+        } else {
+            (base / u64::from(self.read_speedup)).max(1_024)
         }
     }
 
@@ -677,8 +722,9 @@ impl CdRom {
                 self.motor_on = true;
                 self.drive_state = DriveState::Reading;
                 self.xa_playing = false;
+                self.xa_str_stream_active = false;
                 self.queue_interrupt(3, &[self.stat_byte()]);
-                self.pending_sector_delay = Some(self.sector_period_cycles());
+                self.pending_sector_delay = Some(self.sector_period_cycles(true));
             }
             // 0x07 MotorOn
             0x07 => {
@@ -967,10 +1013,17 @@ impl CdRom {
                 let xa_filter_enabled = (self.mode & 0x08) != 0;
                 let is_mode2 = raw[15] == 0x02;
                 let submode = raw[18];
+                let is_realtime = is_mode2 && (submode & 0x40) != 0;
                 let is_xa_audio = is_mode2
                     && (submode & 0x20) != 0
                     && (submode & 0x40) != 0
                     && (submode & 0x04) != 0;
+                let is_str_video = is_mode2 && is_realtime && (submode & 0x02) != 0;
+                if is_xa_audio || is_str_video {
+                    self.xa_str_stream_active = true;
+                } else if !is_realtime {
+                    self.xa_str_stream_active = false;
+                }
 
                 if xa_enabled && is_xa_audio {
                     let filter_match = !xa_filter_enabled
@@ -998,15 +1051,15 @@ impl CdRom {
                             }
                         });
                     }
-                    // XA audio sectors do NOT fire INT1!
-                    return Some(self.sector_period_cycles());
+                    // XA audio sectors do NOT fire INT1 and NEVER receive data speedup!
+                    return Some(self.sector_period_cycles(false));
                 }
 
                 // Data / STR Video sector -> stage sector and emit INT1!
                 self.xa_playing = false;
                 self.staged_sector.copy_from_slice(&raw);
                 self.queue_interrupt(1, &[self.stat_byte()]);
-                Some(self.sector_period_cycles())
+                Some(self.sector_period_cycles(!is_str_video && !is_realtime))
             }
             DriveState::Playing => {
                 let lba = self.cur_lba;

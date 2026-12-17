@@ -21,17 +21,21 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install Linux audio and input dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy lints
+      - name: Run Clippy lints (workspace, native JIT enabled)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Verify psx-core compiles in strict no_std mode
+      - name: Verify psx-core compiles in strict no_std mode (zero unsafe)
         run: cargo check -p psx-core --no-default-features
 
-      - name: Run workspace unit & integration tests
+      - name: Run workspace unit & integration tests (native JIT enabled)
         run: cargo test --workspace

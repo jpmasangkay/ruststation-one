@@ -1,6 +1,6 @@
 //! `.m3u` multi-disc playlist loader supporting runtime disc swapping (`F9`).
 
-use crate::open_single_disc;
+use crate::{AsyncDiscReader, open_single_disc};
 use psx_core::disc::DiscSource;
 use std::path::{Path, PathBuf};
 
@@ -86,5 +86,11 @@ impl DiscSet {
         let disc = open_single_disc(&self.paths[next])?;
         self.current = next;
         Ok((next, disc))
+    }
+
+    /// Advances to the next disc and wraps it in `AsyncDiscReader`.
+    pub fn cycle_next_async(&mut self) -> Result<(usize, Box<dyn DiscSource>), String> {
+        let (idx, disc) = self.cycle_next()?;
+        Ok((idx, Box::new(AsyncDiscReader::new(disc))))
     }
 }

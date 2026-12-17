@@ -1,7 +1,85 @@
+pub mod cached;
 pub mod cop0;
 pub mod decode;
+#[cfg(feature = "jit")]
+pub mod jit;
 
+pub use cached::CachedInterpreter;
 pub use cop0::{Cop0, ExceptionCode};
+
+/// Selectable CPU execution engine tier.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum CpuMode {
+    /// Tier-1: 100% safe reference single-instruction interpreter.
+    #[default]
+    Interpreter,
+    /// Tier-2: 100% safe pre-decoded basic-block cached interpreter (4 KB page invalidation).
+    Cached,
+    /// Tier-3: Feature-gated `dynasmrt` JIT + 64 KB software fastmem LUT (falls back to `Cached` if unavailable).
+    Jit,
+}
+
+impl CpuMode {
+    /// Returns the fastest supported CPU engine on the current build target.
+    #[must_use]
+    pub const fn default_native() -> Self {
+        #[cfg(all(
+            feature = "jit",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            not(target_os = "ios"),
+            not(target_arch = "wasm32")
+        ))]
+        {
+            Self::Jit
+        }
+        #[cfg(not(all(
+            feature = "jit",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            not(target_os = "ios"),
+            not(target_arch = "wasm32")
+        )))]
+        {
+            Self::Cached
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Interpreter => "INTERP",
+            Self::Cached => "CACHED",
+            Self::Jit => "JIT",
+        }
+    }
+}
+
+/// Architectural snapshot used for lockstep differential verification (`--diff-trace`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CpuDiffState {
+    pub pc: u32,
+    pub regs: [u32; 32],
+    pub hi: u32,
+    pub lo: u32,
+    pub sr: u32,
+    pub cause: u32,
+    pub gte_flag: u32,
+}
+
+impl CpuDiffState {
+    #[inline]
+    #[must_use]
+    pub const fn capture(cpu: &Cpu) -> Self {
+        Self {
+            pc: cpu.pc,
+            regs: cpu.regs,
+            hi: cpu.hi,
+            lo: cpu.lo,
+            sr: cpu.cop0.sr,
+            cause: cpu.cop0.cause,
+            gte_flag: cpu.gte.ctrl_regs[31],
+        }
+    }
+}
 
 use crate::bus::{Bus, BusError, GpuBackend, Segment, decode_virtual_addr};
 use crate::gte::Gte;
@@ -12,6 +90,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const ICACHE_LINES: usize = 256;
 
+#[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingLoad {
     pub reg: u8,
@@ -106,6 +185,15 @@ pub struct Cpu {
     /// Monotonic CPU cycle counter and GTE (`COP2`) completion timestamp for hardware busy-stalls.
     pub(crate) cycle_count: u64,
     pub(crate) gte_busy_until: u64,
+    /// Total retired instructions (used for lockstep `--diff-trace` verification).
+    #[serde(skip)]
+    pub(crate) retired_insns: u64,
+
+    /// Transient PGXP shadow vertices accompanying `in_flight_load` / `queued_load`.
+    #[serde(skip)]
+    pub(crate) in_flight_pgxp: crate::pgxp::PgxpVertex,
+    #[serde(skip)]
+    pub(crate) queued_pgxp: crate::pgxp::PgxpVertex,
 
     icache: ICache,
 }
@@ -138,6 +226,9 @@ impl Cpu {
             sr_irq_delay: None,
             cycle_count: 0,
             gte_busy_until: 0,
+            retired_insns: 0,
+            in_flight_pgxp: crate::pgxp::PgxpVertex::INVALID,
+            queued_pgxp: crate::pgxp::PgxpVertex::INVALID,
             icache: ICache::new(),
         }
     }
@@ -164,6 +255,94 @@ impl Cpu {
         if reg != 0 {
             self.queued_load = PendingLoad { reg, val };
         }
+    }
+
+    /// Queues a delayed load accompanied by a PGXP shadow vertex (for `LW` / `MFC2`).
+    #[inline(always)]
+    pub(crate) fn queue_load_pgxp(&mut self, reg: u8, val: u32, pgxp: crate::pgxp::PgxpVertex) {
+        self.queue_load(reg, val);
+        if reg != 0 {
+            self.queued_pgxp = pgxp;
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn retired_insns(&self) -> u64 {
+        self.retired_insns
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn icache_tags_mut_ptr(&mut self) -> *mut u32 {
+        self.icache.tags.as_mut_ptr()
+    }
+
+    /// Returns `true` if every 32-bit instruction in `[phys, phys + insn_count * 4)` (within one
+    /// 4 KB page) is currently resident and valid in the 4 KB instruction cache.
+    #[inline]
+    #[must_use]
+    pub(crate) fn icache_range_valid(&self, phys: u32, insn_count: usize) -> bool {
+        debug_assert!(insn_count > 0 && insn_count <= 64);
+        let first_word = ((phys >> 2) & 0x3) as usize;
+        let last_phys = phys + ((insn_count as u32 - 1) << 2);
+        let first_line = ((phys >> 4) & 0xFF) as usize;
+        let last_line = ((last_phys >> 4) & 0xFF) as usize;
+        let last_word = ((last_phys >> 2) & 0x3) as usize;
+        let tag = phys & 0xFFFF_F000;
+        let tags = &self.icache.tags;
+
+        let mut line = first_line;
+        while line <= last_line {
+            let mut want_mask = 0x0Fu32;
+            if line == first_line {
+                want_mask &= (0x0Fu32 << first_word) & 0x0F;
+            }
+            if line == last_line {
+                want_mask &= (1u32 << (last_word + 1)) - 1;
+            }
+            let entry = tags[line];
+            if (entry & 0xFFFF_F000) != tag || (entry & want_mask) != want_mask {
+                return false;
+            }
+            line += 1;
+        }
+        true
+    }
+
+    /// Reads an instruction word from I-Cache if `cacheable` and resident, otherwise from `bus`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn peek_code_word<G: GpuBackend>(
+        &self,
+        bus: &Bus<G>,
+        vaddr: u32,
+        cacheable: bool,
+    ) -> Option<u32> {
+        if cacheable {
+            let addr = decode_virtual_addr(vaddr);
+            let line = ((addr.phys >> 4) & 0xFF) as usize;
+            let word_idx = ((addr.phys >> 2) & 0x03) as usize;
+            let tag = addr.phys & 0xFFFF_F000;
+            let entry = self.icache.tags[line];
+            if (entry & 0xFFFF_F000) == tag && (entry & (1u32 << word_idx)) != 0 {
+                return Some(self.icache.words[(line << 2) | word_idx]);
+            }
+        }
+        bus.peek_code_word(vaddr)
+    }
+
+    /// Returns `true` when `vaddr` is eligible for I-Cache lookup under the current `BIU_CONFIG`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn is_addr_cacheable<G: GpuBackend>(bus: &Bus<G>, vaddr: u32) -> bool {
+        if (bus.biu_config() & (1 << 11)) == 0 {
+            return false;
+        }
+        let addr = decode_virtual_addr(vaddr);
+        addr.segment == Segment::Kseg0
+            || (addr.segment == Segment::Kuseg && addr.phys < 0x2000_0000)
     }
 
     /// Reads `reg` with hardware `LWL`/`LWR` forwarding (merges against an in-flight load to `reg`).
@@ -316,6 +495,8 @@ impl Cpu {
         // 1. Promote previous instruction's queued delayed load into `in_flight_load`
         self.in_flight_load = self.queued_load;
         self.queued_load = PendingLoad::default();
+        self.in_flight_pgxp = self.queued_pgxp;
+        self.queued_pgxp = crate::pgxp::PgxpVertex::INVALID;
 
         self.current_pc = self.pc;
         self.in_branch_delay = self.next_is_branch;
@@ -328,8 +509,13 @@ impl Cpu {
         if hw_irq || self.sr_irq_delay.is_some() || (self.cop0.cause & 0x0700) != 0 {
             let effective_sr = self.sr_irq_delay.take().unwrap_or(self.cop0.sr);
             if self.cop0.sync_irq_and_check(hw_irq, effective_sr) {
+                if bus.pgxp.is_enabled() && self.in_flight_load.reg != 0 {
+                    bus.pgxp
+                        .write_gpr(self.in_flight_load.reg, self.in_flight_pgxp);
+                }
                 self.raise_exception(ExceptionCode::Interrupt, 0, false);
                 self.cycle_count = self.cycle_count.saturating_add(1);
+                self.retired_insns = self.retired_insns.wrapping_add(1);
                 debug_assert_eq!(self.regs[0], 0);
                 return 1;
             }
@@ -345,6 +531,7 @@ impl Cpu {
             self.cop0.bad_vaddr = self.current_pc;
             self.raise_exception(ExceptionCode::AddressErrorLoad, 0, false);
             self.cycle_count = self.cycle_count.saturating_add(1);
+            self.retired_insns = self.retired_insns.wrapping_add(1);
             debug_assert_eq!(self.regs[0], 0);
             return 1;
         }
@@ -352,6 +539,7 @@ impl Cpu {
         if bpc_trap {
             self.raise_exception(ExceptionCode::Breakpoint, 0, true);
             self.cycle_count = self.cycle_count.saturating_add(1);
+            self.retired_insns = self.retired_insns.wrapping_add(1);
             debug_assert_eq!(self.regs[0], 0);
             return 1;
         }
@@ -362,6 +550,7 @@ impl Cpu {
             Err(_) => {
                 self.raise_exception(ExceptionCode::InstructionBusError, 0, false);
                 self.cycle_count = self.cycle_count.saturating_add(4);
+                self.retired_insns = self.retired_insns.wrapping_add(1);
                 debug_assert_eq!(self.regs[0], 0);
                 return 4;
             }
@@ -378,12 +567,17 @@ impl Cpu {
 
         // 7. Commit `in_flight_load` unless canceled by delay-slot overwrite or exception
         if self.in_flight_load.reg != 0 {
-            self.regs[self.in_flight_load.reg as usize] = self.in_flight_load.val;
+            let r = self.in_flight_load.reg;
+            self.regs[r as usize] = self.in_flight_load.val;
+            if bus.pgxp.is_enabled() {
+                bus.pgxp.write_gpr(r, self.in_flight_pgxp);
+            }
             self.in_flight_load.reg = 0;
         }
 
         self.regs[0] = 0;
         self.cycle_count = self.cycle_count.saturating_add(cycles);
+        self.retired_insns = self.retired_insns.wrapping_add(1);
         debug_assert_eq!(self.regs[0], 0, "$zero invariant violated after step");
         cycles
     }

@@ -7,10 +7,13 @@ license.workspace = true
 [features]
 default = ["std"]
 std = ["serde/std", "postcard/use-std"]
+jit = ["std", "dep:dynasm", "dep:dynasmrt"]
 
 [dependencies]
 serde.workspace = true
 postcard.workspace = true
+dynasm = { version = "5.1", optional = true }
+dynasmrt = { version = "5.1", optional = true }
 
 [[test]]
 name = "phase1_integration"
@@ -19,3 +22,7 @@ path = "../../tests/phase1_integration.rs"
 [[test]]
 name = "phase3_integration"
 path = "../../tests/phase3_integration.rs"
+
+[[test]]
+name = "phase4_cpu"
+path = "../../tests/phase4_cpu.rs"

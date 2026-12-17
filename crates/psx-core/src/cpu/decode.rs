@@ -173,6 +173,17 @@ impl Cpu {
                     // ADDU rd, rs, rt
                     let val = self.regs[rs as usize].wrapping_add(self.regs[rt as usize]);
                     self.set_reg(rd, val);
+                    if bus.pgxp.is_enabled() && rd != 0 {
+                        if rt == 0 {
+                            let pv = bus.pgxp.read_gpr(rs, val);
+                            bus.pgxp.write_gpr(rd, pv);
+                        } else if rs == 0 {
+                            let pv = bus.pgxp.read_gpr(rt, val);
+                            bus.pgxp.write_gpr(rd, pv);
+                        } else {
+                            bus.pgxp.invalidate_gpr(rd);
+                        }
+                    }
                     0
                 }
                 0x22 => {
@@ -201,6 +212,17 @@ impl Cpu {
                     // OR rd, rs, rt
                     let val = self.regs[rs as usize] | self.regs[rt as usize];
                     self.set_reg(rd, val);
+                    if bus.pgxp.is_enabled() && rd != 0 {
+                        if rt == 0 {
+                            let pv = bus.pgxp.read_gpr(rs, val);
+                            bus.pgxp.write_gpr(rd, pv);
+                        } else if rs == 0 {
+                            let pv = bus.pgxp.read_gpr(rt, val);
+                            bus.pgxp.write_gpr(rd, pv);
+                        } else {
+                            bus.pgxp.invalidate_gpr(rd);
+                        }
+                    }
                     0
                 }
                 0x26 => {
@@ -434,7 +456,12 @@ impl Cpu {
                         // MFC2 rt, rd (1-instruction load delay; stalls if GTE is busy!)
                         let stall = self.stall_for_gte(fetch_cycles);
                         let val = self.gte.read_data(rd);
-                        self.queue_load(rt, val);
+                        if bus.pgxp.is_enabled() {
+                            let pv = self.gte.read_pgxp_data(rd);
+                            self.queue_load_pgxp(rt, val, pv);
+                        } else {
+                            self.queue_load(rt, val);
+                        }
                         stall
                     }
                     0x02 => {
@@ -448,7 +475,12 @@ impl Cpu {
                         // MTC2 rt, rd (stalls if GTE is busy)
                         let stall = self.stall_for_gte(fetch_cycles);
                         let val = self.regs[rt as usize];
-                        self.gte.write_data(rd, val);
+                        if bus.pgxp.is_enabled() {
+                            let pv = bus.pgxp.read_gpr(rt, val);
+                            self.gte.write_data_pgxp(rd, val, pv);
+                        } else {
+                            self.gte.write_data(rd, val);
+                        }
                         stall
                     }
                     0x06 => {
@@ -525,7 +557,12 @@ impl Cpu {
                 let vaddr = self.regs[rs as usize].wrapping_add(imm_s);
                 self.exec_load(bus, vaddr, 4, |cpu, bus, addr| {
                     let (w, c) = bus.read32(addr)?;
-                    cpu.queue_load(rt, w);
+                    if bus.pgxp.is_enabled() {
+                        let pv = bus.read_pgxp_word(addr, w);
+                        cpu.queue_load_pgxp(rt, w, pv);
+                    } else {
+                        cpu.queue_load(rt, w);
+                    }
                     Ok(c)
                 })
             }
@@ -601,7 +638,14 @@ impl Cpu {
                 // SW rt, imm_s(rs)
                 let vaddr = self.regs[rs as usize].wrapping_add(imm_s);
                 let val = self.regs[rt as usize];
-                self.exec_store(bus, vaddr, 4, |_cpu, bus, addr| bus.write32(addr, val))
+                self.exec_store(bus, vaddr, 4, |_cpu, bus, addr| {
+                    if bus.pgxp.is_enabled() {
+                        let pv = bus.pgxp.read_gpr(rt, val);
+                        bus.write32_with_pgxp(addr, val, pv)
+                    } else {
+                        bus.write32(addr, val)
+                    }
+                })
             }
             0x2E => {
                 // SWR rt, imm_s(rs)
@@ -639,7 +683,12 @@ impl Cpu {
                     };
                     let (word, c) = bus.read32(addr)?;
                     if cop_num == 2 {
-                        cpu.gte.write_data(rt, word);
+                        if bus.pgxp.is_enabled() {
+                            let pv = bus.read_pgxp_word(addr, word);
+                            cpu.gte.write_data_pgxp(rt, word, pv);
+                        } else {
+                            cpu.gte.write_data(rt, word);
+                        }
                     }
                     Ok(stall + c)
                 })
@@ -656,13 +705,24 @@ impl Cpu {
                 } else {
                     0
                 };
-                let val = if cop_num == 2 {
-                    self.gte.read_data(rt)
+                let (val, pgxp) = if cop_num == 2 {
+                    (
+                        self.gte.read_data(rt),
+                        if bus.pgxp.is_enabled() {
+                            self.gte.read_pgxp_data(rt)
+                        } else {
+                            crate::pgxp::PgxpVertex::INVALID
+                        },
+                    )
                 } else {
-                    0
+                    (0, crate::pgxp::PgxpVertex::INVALID)
                 };
                 self.exec_store(bus, vaddr, 4, |_cpu, bus, addr| {
-                    let c = bus.write32(addr, val)?;
+                    let c = if bus.pgxp.is_enabled() && cop_num == 2 {
+                        bus.write32_with_pgxp(addr, val, pgxp)?
+                    } else {
+                        bus.write32(addr, val)?
+                    };
                     Ok(stall + c)
                 })
             }

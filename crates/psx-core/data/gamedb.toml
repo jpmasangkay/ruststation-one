@@ -1,0 +1,194 @@
+# Curated PlayStation 1 per-game compatibility & timing overrides.
+# Validated, sorted by serial, and embedded as a static lookup table by `crates/psx-core/build.rs`.
+#
+# Supported keys per `[[game]]` entry:
+#   serials                      : ["SLUS-01041", ...] (required, unique across file)
+#   title                        : "Game Title"        (required)
+#   disable_cd_speedup_on_xa_str : bool                (default false)
+#   vram_readback_mode           : "Default" | "Fast" | "AccurateCompute" | "Disabled" (default "Default")
+#   force_mask_bit               : bool                (default false)
+#   disable_widescreen_hack      : bool                (default false)
+#   disable_pgxp_2d              : bool                (default false)
+#   default_controller           : "Digital" | "DualShock" (optional)
+#   libcrypt_pal                 : bool                (default false)
+#   cpu_overclock_pct            : 100..=500           (optional)
+
+[[game]]
+serials = ["SLUS-01041", "SLUS-01080"]
+title = "Chrono Cross"
+disable_cd_speedup_on_xa_str = true
+vram_readback_mode = "AccurateCompute"
+disable_widescreen_hack = true
+
+[[game]]
+serials = ["SLUS-01040", "SLES-02754"]
+title = "Vagrant Story"
+vram_readback_mode = "AccurateCompute"
+disable_cd_speedup_on_xa_str = true
+libcrypt_pal = true
+
+[[game]]
+serials = ["SCUS-94163", "SCUS-94164", "SCUS-94165", "SCES-00867"]
+title = "Final Fantasy VII"
+disable_cd_speedup_on_xa_str = true
+vram_readback_mode = "Fast"
+disable_widescreen_hack = true
+disable_pgxp_2d = true
+
+[[game]]
+serials = ["SLUS-00892", "SLUS-00908", "SLUS-00909", "SLUS-00910", "SLES-02080"]
+title = "Final Fantasy VIII"
+disable_cd_speedup_on_xa_str = true
+vram_readback_mode = "AccurateCompute"
+disable_widescreen_hack = true
+disable_pgxp_2d = true
+libcrypt_pal = true
+
+[[game]]
+serials = ["SLUS-01251", "SLUS-01295", "SLUS-01296", "SLUS-01297", "SLES-02965"]
+title = "Final Fantasy IX"
+disable_cd_speedup_on_xa_str = true
+vram_readback_mode = "AccurateCompute"
+disable_widescreen_hack = true
+disable_pgxp_2d = true
+libcrypt_pal = true
+
+[[game]]
+serials = ["SCUS-94194", "SCES-00984"]
+title = "Gran Turismo"
+default_controller = "DualShock"
+cpu_overclock_pct = 150
+
+[[game]]
+serials = ["SCUS-94455", "SCUS-94488", "SCES-02380", "SCES-12380"]
+title = "Gran Turismo 2"
+default_controller = "DualShock"
+cpu_overclock_pct = 150
+
+[[game]]
+serials = ["SLUS-00402", "SCES-01237"]
+title = "Tekken 3"
+default_controller = "Digital"
+
+[[game]]
+serials = ["SCUS-94424", "SCES-01972"]
+title = "Bloody Roar II"
+default_controller = "Digital"
+
+[[game]]
+serials = ["SLUS-00707", "SLES-01514"]
+title = "Silent Hill"
+disable_cd_speedup_on_xa_str = true
+vram_readback_mode = "Fast"
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SLUS-00594", "SLUS-00776", "SLES-01370", "SLES-11370"]
+title = "Metal Gear Solid"
+disable_cd_speedup_on_xa_str = true
+vram_readback_mode = "AccurateCompute"
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SLUS-00664", "SLUS-00669"]
+title = "Xenogears"
+disable_cd_speedup_on_xa_str = true
+disable_pgxp_2d = true
+
+[[game]]
+serials = ["SCUS-94491", "SCUS-94584", "SCUS-94585", "SCUS-94586", "SCES-03043"]
+title = "The Legend of Dragoon"
+disable_cd_speedup_on_xa_str = true
+vram_readback_mode = "Fast"
+disable_widescreen_hack = true
+disable_pgxp_2d = true
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SLUS-00797", "SCES-01706"]
+title = "Ridge Racer Type 4"
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SLUS-00421", "SLUS-00592", "SLUS-00748", "SLUS-00756", "SLES-00972", "SLES-10972"]
+title = "Resident Evil 2"
+disable_cd_speedup_on_xa_str = true
+force_mask_bit = true
+disable_widescreen_hack = true
+disable_pgxp_2d = true
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SLUS-00923", "SLES-02529"]
+title = "Resident Evil 3: Nemesis"
+disable_cd_speedup_on_xa_str = true
+force_mask_bit = true
+disable_widescreen_hack = true
+disable_pgxp_2d = true
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SLUS-00922", "SLES-02207"]
+title = "Dino Crisis"
+disable_cd_speedup_on_xa_str = true
+force_mask_bit = true
+libcrypt_pal = true
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SCUS-94426", "SCES-02105"]
+title = "Crash Team Racing"
+disable_cd_speedup_on_xa_str = true
+libcrypt_pal = true
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SCUS-94425", "SCES-02104"]
+title = "Spyro 2: Ripto's Rage!"
+disable_cd_speedup_on_xa_str = true
+libcrypt_pal = true
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SCUS-94467", "SCES-02835"]
+title = "Spyro: Year of the Dragon"
+disable_cd_speedup_on_xa_str = true
+libcrypt_pal = true
+default_controller = "DualShock"
+
+[[game]]
+serials = ["SCUS-94423", "SCES-01564"]
+title = "Ape Escape"
+default_controller = "DualShock"
+libcrypt_pal = true
+
+[[game]]
+serials = ["SLUS-00842", "SLES-01816"]
+title = "Driver"
+default_controller = "DualShock"
+cpu_overclock_pct = 150
+
+[[game]]
+serials = ["SLUS-01161", "SLUS-01318", "SLES-02993", "SLES-12993"]
+title = "Driver 2"
+disable_cd_speedup_on_xa_str = true
+default_controller = "DualShock"
+cpu_overclock_pct = 150
+
+[[game]]
+serials = ["SLUS-01156", "SLUS-01179"]
+title = "Valkyrie Profile"
+disable_cd_speedup_on_xa_str = true
+disable_pgxp_2d = true
+
+[[game]]
+serials = ["SCUS-94421", "SCUS-94422", "SCES-02159", "SCES-12159"]
+title = "Star Ocean: The Second Story"
+disable_cd_speedup_on_xa_str = true
+disable_pgxp_2d = true
+
+[[game]]
+serials = ["SLUS-00870", "SCES-01979"]
+title = "Formula One 99"
+libcrypt_pal = true
+default_controller = "DualShock"

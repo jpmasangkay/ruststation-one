@@ -1,6 +1,7 @@
-use crate::bus::{GpuBackend, RAM_BYTES};
+use crate::bus::{CODE_PAGE_COUNT, CODE_PAGE_SHIFT, GpuBackend, RAM_BYTES};
 use crate::cdrom::CdRom;
 use crate::mdec::Mdec;
+use crate::pgxp::PgxpMemory;
 use crate::spu::Spu;
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +83,11 @@ pub struct DmaController {
     active_spu_dma: Option<ActiveSpuDma>,
     pending_spu_dma_delay: Option<u64>,
     active_mdec_out: Option<ActiveMdecOutDma>,
+    /// Transient 512-bit bitmap of 4 KB Main RAM pages written by DMA (consumed by `Bus`).
+    #[serde(skip)]
+    dirty_ram_pages: [u64; CODE_PAGE_COUNT / 64],
+    #[serde(skip)]
+    has_dirty_ram: bool,
 }
 
 impl Default for DmaController {
@@ -106,7 +112,30 @@ impl DmaController {
             active_spu_dma: None,
             pending_spu_dma_delay: None,
             active_mdec_out: None,
+            dirty_ram_pages: [0; CODE_PAGE_COUNT / 64],
+            has_dirty_ram: false,
         }
+    }
+
+    #[inline(always)]
+    fn mark_ram_dirty(&mut self, addr: u32) {
+        let page = ((addr as usize) & (RAM_BYTES - 1)) >> CODE_PAGE_SHIFT;
+        self.dirty_ram_pages[page >> 6] |= 1u64 << (page & 63);
+        self.has_dirty_ram = true;
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_dirty_ram(&self) -> bool {
+        self.has_dirty_ram
+    }
+
+    #[inline]
+    pub fn take_dirty_ram_pages(&mut self) -> [u64; CODE_PAGE_COUNT / 64] {
+        let bits = self.dirty_ram_pages;
+        self.dirty_ram_pages = [0; CODE_PAGE_COUNT / 64];
+        self.has_dirty_ram = false;
+        bits
     }
 
     #[inline(always)]
@@ -156,11 +185,20 @@ impl DmaController {
         val: u32,
         dev: &mut DmaDevices<'_, G>,
     ) -> DmaStepResult {
+        self.write_dpcr_with_pgxp(val, dev, None)
+    }
+
+    pub fn write_dpcr_with_pgxp<G: GpuBackend>(
+        &mut self,
+        val: u32,
+        dev: &mut DmaDevices<'_, G>,
+        pgxp: Option<&PgxpMemory>,
+    ) -> DmaStepResult {
         self.dpcr = val;
         let mut combined = DmaStepResult::default();
         for ch in 0..DMA_CHANNEL_COUNT {
             if self.channel_can_start(ch, dev) {
-                let res = self.start_channel_transfer(ch, dev);
+                let res = self.start_channel_transfer(ch, dev, pgxp);
                 combined.irq3_pulse |= res.irq3_pulse;
                 if res.resume_delay_cycles.is_some() {
                     combined.resume_delay_cycles = res.resume_delay_cycles;
@@ -247,6 +285,17 @@ impl DmaController {
         val: u32,
         dev: &mut DmaDevices<'_, G>,
     ) -> DmaStepResult {
+        self.write_channel_with_pgxp(ch, reg_idx, val, dev, None)
+    }
+
+    pub fn write_channel_with_pgxp<G: GpuBackend>(
+        &mut self,
+        ch: usize,
+        reg_idx: u32,
+        val: u32,
+        dev: &mut DmaDevices<'_, G>,
+        pgxp: Option<&PgxpMemory>,
+    ) -> DmaStepResult {
         debug_assert!(ch < DMA_CHANNEL_COUNT);
         match reg_idx & 3 {
             0 => {
@@ -267,7 +316,7 @@ impl DmaController {
                 self.channels[ch].chcr = masked;
 
                 if self.channel_can_start(ch, dev) {
-                    self.start_channel_transfer(ch, dev)
+                    self.start_channel_transfer(ch, dev, pgxp)
                 } else {
                     DmaStepResult::default()
                 }
@@ -280,6 +329,7 @@ impl DmaController {
         &mut self,
         ch: usize,
         dev: &mut DmaDevices<'_, G>,
+        pgxp: Option<&PgxpMemory>,
     ) -> DmaStepResult {
         let chcr = self.channels[ch].chcr;
         let sync_mode = (chcr >> 9) & 3;
@@ -404,6 +454,7 @@ impl DmaController {
                             let word = dev.gpu.read_gpuread();
                             let off = (addr & 0x001F_FFFC) as usize;
                             dev.ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                            self.mark_ram_dirty(addr);
                             addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                         }
                     }
@@ -443,6 +494,7 @@ impl DmaController {
                             let word = dev.gpu.read_gpuread();
                             let off = (addr & 0x001F_FFFC) as usize;
                             dev.ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                            self.mark_ram_dirty(addr);
                             addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                         }
                     }
@@ -460,7 +512,7 @@ impl DmaController {
                         next_addr: self.channels[2].madr & 0x00FF_FFFF,
                         total_nodes: 0,
                     });
-                    self.step_gpu_linked_list(dev.ram, dev.gpu)
+                    self.step_gpu_linked_list_with_pgxp(dev.ram, dev.gpu, pgxp)
                 }
                 _ => DmaStepResult {
                     irq3_pulse: self.complete_channel(2),
@@ -495,6 +547,7 @@ impl DmaController {
                         let word = dev.cdrom.read_dma_word();
                         let off = (addr & 0x001F_FFFC) as usize;
                         dev.ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                        self.mark_ram_dirty(addr);
                         addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                     }
                 }
@@ -562,6 +615,7 @@ impl DmaController {
                             let word = dev.spu.dma_read_word();
                             let off = (addr & 0x001F_FFFC) as usize;
                             dev.ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                            self.mark_ram_dirty(addr);
                             addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                         }
                     }
@@ -589,6 +643,7 @@ impl DmaController {
                     };
                     let off = addr as usize;
                     dev.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                    self.mark_ram_dirty(addr);
                     addr = addr.wrapping_sub(4) & 0x001F_FFFC;
                 }
                 DmaStepResult {
@@ -615,6 +670,7 @@ impl DmaController {
                         for _ in 0..words {
                             let off = (addr & 0x001F_FFFC) as usize;
                             dev.ram[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                            self.mark_ram_dirty(addr);
                             addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                         }
                         self.channels[ch].madr = addr;
@@ -645,15 +701,34 @@ impl DmaController {
         ram: &[u8; RAM_BYTES],
         gpu: &mut G,
     ) -> DmaStepResult {
+        self.step_gpu_linked_list_with_pgxp(ram, gpu, None)
+    }
+
+    /// Processes a bounded slice of an active `DMA2` (`GPU`) linked-list transfer with optional PGXP.
+    pub fn step_gpu_linked_list_with_pgxp<G: GpuBackend>(
+        &mut self,
+        ram: &[u8; RAM_BYTES],
+        gpu: &mut G,
+        pgxp: Option<&PgxpMemory>,
+    ) -> DmaStepResult {
         let Some(mut chain) = self.active_gpu_chain else {
             return DmaStepResult::default();
         };
 
+        let pgxp_on = pgxp.is_some_and(PgxpMemory::is_enabled);
+        let chcr = self.channels[2].chcr;
+        let chopping = (chcr & (1 << 8)) != 0;
+        let max_words = if chopping {
+            let dma_win = 1usize << ((chcr >> 16) & 7);
+            dma_win.clamp(8, DMA_SLICE_MAX_WORDS)
+        } else {
+            DMA_SLICE_MAX_WORDS
+        };
         let mut slice_nodes = 0usize;
         let mut slice_words = 0usize;
 
         while slice_nodes < DMA_SLICE_MAX_NODES
-            && slice_words < DMA_SLICE_MAX_WORDS
+            && slice_words < max_words
             && chain.total_nodes < MAX_DMA_CHAIN_NODES
         {
             let cur_addr = chain.next_addr;
@@ -675,14 +750,20 @@ impl DmaController {
             let count = (header >> 24) as usize;
 
             for i in 1..=count {
-                let w_off = (aligned.wrapping_add((i as u32) * 4) & 0x001F_FFFC) as usize;
+                let w_addr = aligned.wrapping_add((i as u32) * 4) & 0x001F_FFFC;
+                let w_off = w_addr as usize;
                 let word = u32::from_le_bytes([
                     ram[w_off],
                     ram[w_off + 1],
                     ram[w_off + 2],
                     ram[w_off + 3],
                 ]);
-                gpu.write_gp0(word);
+                if pgxp_on && let Some(pm) = pgxp {
+                    let pv = pm.read_ram_word(w_addr, word);
+                    gpu.write_gp0_with_pgxp(word, pv);
+                } else {
+                    gpu.write_gp0(word);
+                }
             }
 
             slice_nodes += 1;
@@ -714,7 +795,12 @@ impl DmaController {
 
         // More packets remain: yield slice back to CPU/scheduler and resume shortly
         self.active_gpu_chain = Some(chain);
-        let delay = (slice_words as u64).max(64);
+        let cpu_win = if chopping {
+            1u64 << ((chcr >> 20) & 7)
+        } else {
+            64
+        };
+        let delay = (slice_words as u64).max(cpu_win).clamp(16, 4_096);
         self.pending_resume_delay = Some(delay);
         DmaStepResult {
             irq3_pulse: false,
@@ -741,6 +827,7 @@ impl DmaController {
                 let word = spu.dma_read_word();
                 let off = (addr & 0x001F_FFFC) as usize;
                 ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                self.mark_ram_dirty(addr);
                 addr = addr.wrapping_add(job.step_bytes) & 0x001F_FFFC;
             }
         }
@@ -766,6 +853,7 @@ impl DmaController {
             let word = mdec.read_data();
             let off = (job.addr & 0x001F_FFFC) as usize;
             ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            self.mark_ram_dirty(job.addr);
             job.addr = job.addr.wrapping_add(job.step_bytes) & 0x001F_FFFC;
             job.words_remaining -= 1;
         }

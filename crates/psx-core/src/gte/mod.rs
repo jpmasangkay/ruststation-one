@@ -2,6 +2,7 @@ pub mod unr;
 
 pub use unr::{UNR_TABLE, unr_divide};
 
+use crate::pgxp::PgxpVertex;
 use serde::{Deserialize, Serialize};
 
 /// Bitmask of `FLAG` (`r63`) bits that set the summary Error Flag (`bit 31`):
@@ -15,6 +16,9 @@ pub struct Gte {
     pub data_regs: [u32; 32],
     /// Raw backing storage for `COP2C r0..r31` (`r32..r63`).
     pub ctrl_regs: [u32; 32],
+    /// Floating-point PGXP shadow state for `SXY0` (`0`), `SXY1` (`1`), and `SXY2` (`2`).
+    #[serde(skip)]
+    pub pgxp_sxy: [PgxpVertex; 3],
 }
 
 impl Default for Gte {
@@ -29,6 +33,7 @@ impl Gte {
         let mut s = Self {
             data_regs: [0; 32],
             ctrl_regs: [0; 32],
+            pgxp_sxy: [PgxpVertex::INVALID; 3],
         };
         s.data_regs[31] = 32; // LZCR for initial LZCS = 0
         s
@@ -60,6 +65,35 @@ impl Gte {
         }
     }
 
+    /// Reads the PGXP shadow vertex associated with `SXY0..SXY2`/`SXYP` (`r12..=r15`).
+    #[inline(always)]
+    #[must_use]
+    pub fn read_pgxp_data(&self, reg: u8) -> PgxpVertex {
+        match reg & 0x1F {
+            12 => self.pgxp_sxy[0],
+            13 => self.pgxp_sxy[1],
+            14 | 15 => self.pgxp_sxy[2],
+            _ => PgxpVertex::INVALID,
+        }
+    }
+
+    /// Writes `reg` and propagates its PGXP shadow vertex (for `MTC2`/`LWC2`).
+    #[inline]
+    pub fn write_data_pgxp(&mut self, reg: u8, val: u32, pgxp: PgxpVertex) {
+        self.write_data(reg, val);
+        let checked = if pgxp.matches_word(val) {
+            pgxp
+        } else {
+            PgxpVertex::INVALID
+        };
+        match reg & 0x1F {
+            12 => self.pgxp_sxy[0] = checked,
+            13 => self.pgxp_sxy[1] = checked,
+            14 | 15 => self.pgxp_sxy[2] = checked,
+            _ => {}
+        }
+    }
+
     #[inline]
     pub fn write_data(&mut self, reg: u8, val: u32) {
         let r = (reg & 0x1F) as usize;
@@ -70,11 +104,26 @@ impl Gte {
             7 | 16 | 17 | 18 | 19 => {
                 self.data_regs[r] = val & 0xFFFF;
             }
+            12 => {
+                self.data_regs[12] = val;
+                self.pgxp_sxy[0] = PgxpVertex::INVALID;
+            }
+            13 => {
+                self.data_regs[13] = val;
+                self.pgxp_sxy[1] = PgxpVertex::INVALID;
+            }
+            14 => {
+                self.data_regs[14] = val;
+                self.pgxp_sxy[2] = PgxpVertex::INVALID;
+            }
             // Writing SXYP (r15) pushes the SXY0 -> SXY1 -> SXY2 FIFO!
             15 => {
                 self.data_regs[12] = self.data_regs[13];
                 self.data_regs[13] = self.data_regs[14];
                 self.data_regs[14] = val;
+                self.pgxp_sxy[0] = self.pgxp_sxy[1];
+                self.pgxp_sxy[1] = self.pgxp_sxy[2];
+                self.pgxp_sxy[2] = PgxpVertex::INVALID;
             }
             // Writing IRGB (r28) expands 5-bit unsigned channels * 0x80 into IR1..IR3
             28 => {
@@ -504,20 +553,20 @@ impl Gte {
         let tr = self.ctrl_vec3(5);
         let v = self.vec_v(v_idx);
 
-        let mut mac_z44 = 0i64;
+        let mut mac_xyz44 = [0i64; 3];
         for i in 0..3 {
             let step1 = self.check_mac44(i + 1, (tr[i] << 12) + rt[i][0] * v[0]);
             let step2 = self.check_mac44(i + 1, step1 + rt[i][1] * v[1]);
             let step3 = self.check_mac44(i + 1, step2 + rt[i][2] * v[2]);
+            mac_xyz44[i] = step3;
             let mac = self.finish_mac(i + 1, step3, sf_shift);
 
             if i < 2 {
                 self.set_ir(i + 1, mac, lm);
             } else {
-                mac_z44 = step3;
                 // Hardware RTPS/RTPT IR3 quirk:
                 // 1) FLAG bit 22 is checked against `(mac_z44 >> 12)` with `lm = false` (-0x8000..+0x7FFF)!
-                let ir3_flag_test = (mac_z44 >> 12) as i32;
+                let ir3_flag_test = (step3 >> 12) as i32;
                 if !(-0x8000..=0x7FFF).contains(&ir3_flag_test) {
                     self.set_flag_bit(22);
                 }
@@ -527,6 +576,7 @@ impl Gte {
                 self.data_regs[11] = (clamped_ir3 as i16) as i32 as u32;
             }
         }
+        let mac_z44 = mac_xyz44[2];
 
         // Push SZ3 clamped from `(mac_z44 >> 12)` (ALWAYS shifted by 12 regardless of `sf`!)
         let sz3 = self.push_sz((mac_z44 >> 12) as i32);
@@ -544,7 +594,52 @@ impl Gte {
 
         let sx_mac0 = self.set_mac0(q * (self.ir(1) as i64) + ofx);
         let sy_mac0 = self.set_mac0(q * (self.ir(2) as i64) + ofy);
-        self.push_sxy(sx_mac0 >> 16, sy_mac0 >> 16);
+        let sx_i = sx_mac0 >> 16;
+        let sy_i = sy_mac0 >> 16;
+        self.push_sxy(sx_i, sy_i);
+
+        // Record pre-truncation subpixel PGXP shadow vertex for SXY2 (`no_std`-safe float checks)
+        let raw_sxy = self.data_regs[14];
+        let z_f = (mac_z44 as f64) / 4096.0;
+        let pgxp_vtx = if !div_ovf
+            && z_f >= 1.0
+            && sz3 > 0
+            && h > 0
+            && (-0x400..=0x3FF).contains(&sx_i)
+            && (-0x400..=0x3FF).contains(&sy_i)
+        {
+            let sx_int = (raw_sxy as i16) as f64;
+            let sy_int = ((raw_sxy >> 16) as i16) as f64;
+            let x_f = (mac_xyz44[0] as f64) / 4096.0;
+            let y_f = (mac_xyz44[1] as f64) / 4096.0;
+            let ofx_f = (ofx as f64) / 65536.0;
+            let ofy_f = (ofy as f64) / 65536.0;
+            let (proj_x, proj_y) = if sf_shift == 12 && !lm {
+                let px = (x_f * f64::from(h)) / z_f + ofx_f;
+                let py = (y_f * f64::from(h)) / z_f + ofy_f;
+                let dx = px - sx_int;
+                let dy = py - sy_int;
+                if dx > -2.0 && dx < 2.0 && dy > -2.0 && dy < 2.0 {
+                    (px, py)
+                } else {
+                    ((sx_mac0 as f64) / 65536.0, (sy_mac0 as f64) / 65536.0)
+                }
+            } else {
+                ((sx_mac0 as f64) / 65536.0, (sy_mac0 as f64) / 65536.0)
+            };
+            PgxpVertex {
+                x: proj_x.clamp(-1024.0, 1023.999) as f32,
+                y: proj_y.clamp(-1024.0, 1023.999) as f32,
+                z: (z_f as f32).clamp(1.0, 65535.0),
+                valid: true,
+                raw_sxy,
+            }
+        } else {
+            PgxpVertex::INVALID
+        };
+        self.pgxp_sxy[0] = self.pgxp_sxy[1];
+        self.pgxp_sxy[1] = self.pgxp_sxy[2];
+        self.pgxp_sxy[2] = pgxp_vtx;
 
         if calc_depth_cue {
             let dqa = ((self.ctrl_regs[27] as i16) as i32) as i64;
