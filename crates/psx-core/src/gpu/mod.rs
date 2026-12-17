@@ -11,6 +11,8 @@ use crate::bus::GpuBackend;
 use crate::scheduler::MASTER_CLOCK_HZ;
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
 
 /// NTSC GPU clock frequency (`53.693175 MHz`).
 pub const GPU_CLOCK_NTSC_HZ: u64 = 53_693_175;
@@ -34,7 +36,7 @@ pub struct GpuTimingEdges {
     pub frame_complete: bool,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct VramTransfer {
     x: u16,
     y: u16,
@@ -81,7 +83,7 @@ impl VramTransfer {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Gp0State {
     Idle,
     Collecting {
@@ -154,6 +156,45 @@ pub struct SoftwareGpu {
     in_hblank: bool,
     in_vblank: bool,
     /// Fractional remainder (`0..GPU_CLOCK_HZ`) for drift-free GPU-to-CPU cycle conversion.
+    cpu_cycle_frac: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SoftwareGpuSnapshot {
+    vram_bytes: Vec<u8>,
+    fifo: [u32; GP0_FIFO_CAPACITY],
+    fifo_len: usize,
+    gp0_state: Gp0State,
+    vram_to_cpu: Option<VramTransfer>,
+    gpuread_latch: u32,
+    env: DrawEnv,
+    tex_window_raw: u32,
+    draw_area_tl_raw: u32,
+    draw_area_br_raw: u32,
+    draw_offset_raw: u32,
+    draw_to_display: bool,
+    tex_disable_allowed: bool,
+    display_disabled: bool,
+    dma_direction: u8,
+    display_vram_x: u16,
+    display_vram_y: u16,
+    h_range_x1: u16,
+    h_range_x2: u16,
+    v_range_y1: u16,
+    v_range_y2: u16,
+    h_res1: u8,
+    h_res2: bool,
+    v_res_480: bool,
+    is_pal: bool,
+    is_24bit: bool,
+    interlaced: bool,
+    reverse_flag: bool,
+    irq_active: bool,
+    irq_edge_pending: bool,
+    scanline: u16,
+    odd_field: bool,
+    in_hblank: bool,
+    in_vblank: bool,
     cpu_cycle_frac: u64,
 }
 
@@ -1162,6 +1203,115 @@ impl GpuBackend for SoftwareGpu {
 
     fn render_vram_rgba8(&self, out: &mut [u8]) {
         scanout_vram_rgba8(&self.vram, out);
+    }
+
+    fn save_state_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        let mut vram_bytes = Vec::with_capacity(VRAM_PIXELS * 2);
+        for &px in self.vram.as_slice() {
+            vram_bytes.extend_from_slice(&px.to_le_bytes());
+        }
+        let snap = SoftwareGpuSnapshot {
+            vram_bytes,
+            fifo: self.fifo,
+            fifo_len: self.fifo_len,
+            gp0_state: self.gp0_state,
+            vram_to_cpu: self.vram_to_cpu,
+            gpuread_latch: self.gpuread_latch,
+            env: self.env,
+            tex_window_raw: self.tex_window_raw,
+            draw_area_tl_raw: self.draw_area_tl_raw,
+            draw_area_br_raw: self.draw_area_br_raw,
+            draw_offset_raw: self.draw_offset_raw,
+            draw_to_display: self.draw_to_display,
+            tex_disable_allowed: self.tex_disable_allowed,
+            display_disabled: self.display_disabled,
+            dma_direction: self.dma_direction,
+            display_vram_x: self.display_vram_x,
+            display_vram_y: self.display_vram_y,
+            h_range_x1: self.h_range_x1,
+            h_range_x2: self.h_range_x2,
+            v_range_y1: self.v_range_y1,
+            v_range_y2: self.v_range_y2,
+            h_res1: self.h_res1,
+            h_res2: self.h_res2,
+            v_res_480: self.v_res_480,
+            is_pal: self.is_pal,
+            is_24bit: self.is_24bit,
+            interlaced: self.interlaced,
+            reverse_flag: self.reverse_flag,
+            irq_active: self.irq_active,
+            irq_edge_pending: self.irq_edge_pending,
+            scanline: self.scanline,
+            odd_field: self.odd_field,
+            in_hblank: self.in_hblank,
+            in_vblank: self.in_vblank,
+            cpu_cycle_frac: self.cpu_cycle_frac,
+        };
+        postcard::to_allocvec(&snap).map_err(|_| "Failed to serialize SoftwareGpu state")
+    }
+
+    fn load_state_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let snap: SoftwareGpuSnapshot =
+            postcard::from_bytes(bytes).map_err(|_| "Failed to deserialize SoftwareGpu state")?;
+        if snap.vram_bytes.len() != VRAM_PIXELS * 2 {
+            return Err("Invalid SoftwareGpu VRAM snapshot length");
+        }
+        for (dst, chunk) in self
+            .vram
+            .iter_mut()
+            .zip(snap.vram_bytes.as_chunks::<2>().0.iter())
+        {
+            *dst = u16::from_le_bytes(*chunk);
+        }
+        self.fifo = snap.fifo;
+        self.fifo_len = snap.fifo_len.min(GP0_FIFO_CAPACITY);
+        self.gp0_state = snap.gp0_state;
+        self.vram_to_cpu = snap.vram_to_cpu;
+        self.gpuread_latch = snap.gpuread_latch;
+        self.env = snap.env;
+        self.tex_window_raw = snap.tex_window_raw;
+        self.draw_area_tl_raw = snap.draw_area_tl_raw;
+        self.draw_area_br_raw = snap.draw_area_br_raw;
+        self.draw_offset_raw = snap.draw_offset_raw;
+        self.draw_to_display = snap.draw_to_display;
+        self.tex_disable_allowed = snap.tex_disable_allowed;
+        self.display_disabled = snap.display_disabled;
+        self.dma_direction = snap.dma_direction;
+        self.display_vram_x = snap.display_vram_x;
+        self.display_vram_y = snap.display_vram_y;
+        self.h_range_x1 = snap.h_range_x1;
+        self.h_range_x2 = snap.h_range_x2;
+        self.v_range_y1 = snap.v_range_y1;
+        self.v_range_y2 = snap.v_range_y2;
+        self.h_res1 = snap.h_res1;
+        self.h_res2 = snap.h_res2;
+        self.v_res_480 = snap.v_res_480;
+        self.is_pal = snap.is_pal;
+        self.is_24bit = snap.is_24bit;
+        self.interlaced = snap.interlaced;
+        self.reverse_flag = snap.reverse_flag;
+        self.irq_active = snap.irq_active;
+        self.irq_edge_pending = snap.irq_edge_pending;
+        self.scanline = snap.scanline;
+        self.odd_field = snap.odd_field;
+        self.in_hblank = snap.in_hblank;
+        self.in_vblank = snap.in_vblank;
+        self.cpu_cycle_frac = snap.cpu_cycle_frac;
+        Ok(())
+    }
+
+    fn vram_crc32(&self) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &px in self.vram.as_slice() {
+            for b in px.to_le_bytes() {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+        }
+        !crc
     }
 }
 

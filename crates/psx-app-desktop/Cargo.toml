@@ -6,7 +6,10 @@ license.workspace = true
 
 [dependencies]
 psx-core.workspace = true
+psx-disc.workspace = true
 bytemuck = { version = "1.25", features = ["derive"] }
+cpal = "0.15"
 pollster = "0.4"
+rtrb = "0.3"
 wgpu = "25"
 winit = "0.30"

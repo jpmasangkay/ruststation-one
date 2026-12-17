@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 psx-core.workspace = true
+psx-disc.workspace = true
 png = "0.18"

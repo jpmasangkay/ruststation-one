@@ -1,4 +1,5 @@
 use crate::gpu::display::{VRAM_HEIGHT, VRAM_PIXELS, VRAM_WIDTH};
+use serde::{Deserialize, Serialize};
 
 /// Exact PS1 4x4 ordered Bayer dithering matrix indexed by `[y & 3][x & 3]`.
 pub const DITHER_MATRIX: [[i32; 4]; 4] = [
@@ -12,7 +13,7 @@ pub const DITHER_MATRIX: [[i32; 4]; 4] = [
 ///
 /// Value `3` (`Reserved15`) behaves as 15-bit direct color when sampling, while reading back
 /// raw `0b11` in `GPUSTAT[8:7]` exactly like PlayStation 1 GPU silicon.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum TextureDepth {
     #[default]
@@ -36,7 +37,7 @@ impl TextureDepth {
 }
 
 /// Active GPU rasterization environment (drawing area, offset, texpage, texture window, mask).
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DrawEnv {
     pub draw_x1: i32,
     pub draw_y1: i32,

@@ -23,12 +23,14 @@ pub enum EventKind {
     VblankEdge,
     SpuCatchUp,
     CdRomIrq,
+    CdRomSector,
     Sio0AckIrq,
     MdecComplete,
     Timer0Target,
     Timer1Target,
     Timer2Target,
     DmaSliceResume,
+    SpuDmaComplete,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

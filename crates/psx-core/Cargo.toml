@@ -15,3 +15,7 @@ postcard.workspace = true
 [[test]]
 name = "phase1_integration"
 path = "../../tests/phase1_integration.rs"
+
+[[test]]
+name = "phase3_integration"
+path = "../../tests/phase3_integration.rs"

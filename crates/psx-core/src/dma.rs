@@ -1,4 +1,7 @@
 use crate::bus::{GpuBackend, RAM_BYTES};
+use crate::cdrom::CdRom;
+use crate::mdec::Mdec;
+use crate::spu::Spu;
 use serde::{Deserialize, Serialize};
 
 /// Total number of PlayStation 1 DMA channels (`0: MDECin .. 6: OTC`).
@@ -32,6 +35,22 @@ struct ActiveGpuChain {
     total_nodes: usize,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ActiveSpuDma {
+    addr: u32,
+    words: u32,
+    step_bytes: u32,
+    from_ram: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ActiveMdecOutDma {
+    addr: u32,
+    words_remaining: u32,
+    step_bytes: u32,
+    sync_mode: u32,
+}
+
 /// Side effects produced by a DMA register write or resumed DMA slice.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DmaStepResult {
@@ -39,6 +58,17 @@ pub struct DmaStepResult {
     pub irq3_pulse: bool,
     /// Optional cycle delay to schedule `EventKind::DmaSliceResume` for a multi-slice `DMA2` chain.
     pub resume_delay_cycles: Option<u64>,
+    /// Optional cycle delay to schedule `EventKind::SpuDmaComplete` for delayed `DMA4` completion.
+    pub spu_dma_delay_cycles: Option<u64>,
+}
+
+/// Borrowed device endpoints serviced by the 7-channel DMA controller (zero dynamic dispatch).
+pub struct DmaDevices<'a, G: GpuBackend> {
+    pub ram: &'a mut [u8; RAM_BYTES],
+    pub gpu: &'a mut G,
+    pub spu: &'a mut Spu,
+    pub cdrom: &'a mut CdRom,
+    pub mdec: &'a mut Mdec,
 }
 
 /// Complete 7-channel PlayStation 1 DMA controller (`0x1F80_1080..=0x1F80_10FF`).
@@ -49,6 +79,9 @@ pub struct DmaController {
     dicr: u32,
     active_gpu_chain: Option<ActiveGpuChain>,
     pending_resume_delay: Option<u64>,
+    active_spu_dma: Option<ActiveSpuDma>,
+    pending_spu_dma_delay: Option<u64>,
+    active_mdec_out: Option<ActiveMdecOutDma>,
 }
 
 impl Default for DmaController {
@@ -70,6 +103,9 @@ impl DmaController {
             dicr: 0,
             active_gpu_chain: None,
             pending_resume_delay: None,
+            active_spu_dma: None,
+            pending_spu_dma_delay: None,
+            active_mdec_out: None,
         }
     }
 
@@ -96,6 +132,11 @@ impl DmaController {
         self.pending_resume_delay.take()
     }
 
+    #[inline(always)]
+    pub fn take_spu_dma_delay(&mut self) -> Option<u64> {
+        self.pending_spu_dma_delay.take()
+    }
+
     #[inline]
     #[must_use]
     pub fn read_channel(&self, ch: usize, reg_idx: u32, open_bus: u32) -> u32 {
@@ -108,9 +149,61 @@ impl DmaController {
         }
     }
 
-    #[inline]
-    pub fn write_dpcr(&mut self, val: u32) {
+    /// Writes `DPCR` (`0x1F80_10F0`) and immediately starts any channel whose `CHCR.24` was
+    /// already armed before its master enable bit in `DPCR` was raised (exact PS1 silicon behavior).
+    pub fn write_dpcr<G: GpuBackend>(
+        &mut self,
+        val: u32,
+        dev: &mut DmaDevices<'_, G>,
+    ) -> DmaStepResult {
         self.dpcr = val;
+        let mut combined = DmaStepResult::default();
+        for ch in 0..DMA_CHANNEL_COUNT {
+            if self.channel_can_start(ch, dev) {
+                let res = self.start_channel_transfer(ch, dev);
+                combined.irq3_pulse |= res.irq3_pulse;
+                if res.resume_delay_cycles.is_some() {
+                    combined.resume_delay_cycles = res.resume_delay_cycles;
+                }
+                if res.spu_dma_delay_cycles.is_some() {
+                    combined.spu_dma_delay_cycles = res.spu_dma_delay_cycles;
+                }
+            }
+        }
+        combined
+    }
+
+    /// Sets `DPCR` without triggering pending channels (convenience helper for unit tests).
+    #[inline]
+    pub fn set_dpcr_raw(&mut self, val: u32) {
+        self.dpcr = val;
+    }
+
+    fn channel_can_start<G: GpuBackend>(&self, ch: usize, dev: &DmaDevices<'_, G>) -> bool {
+        let already_running = (ch == 2 && self.active_gpu_chain.is_some())
+            || (ch == 4 && self.active_spu_dma.is_some())
+            || (ch == 1 && self.active_mdec_out.is_some());
+        if already_running {
+            return false;
+        }
+        let chcr = self.channels[ch].chcr;
+        let channel_enabled = ((self.dpcr >> (ch * 4 + 3)) & 1) != 0;
+        let start_busy = (chcr & (1 << 24)) != 0;
+        if !channel_enabled || !start_busy {
+            return false;
+        }
+        let sync_mode = (chcr >> 9) & 3;
+        let manual_trigger = (chcr & (1 << 28)) != 0;
+        let hw_dreq = match ch {
+            2 => (dev.gpu.read_gpustat() & (1 << 25)) != 0,
+            4 => (dev.spu.spustat() & (1 << 7)) != 0,
+            _ => false,
+        };
+        if sync_mode == 0 {
+            manual_trigger || hw_dreq
+        } else {
+            true
+        }
     }
 
     /// Writes `DICR` (`0x1F80_10F4`) and returns `true` iff bit 31 transitioned `0 -> 1` (`IRQ3`).
@@ -152,8 +245,7 @@ impl DmaController {
         ch: usize,
         reg_idx: u32,
         val: u32,
-        ram: &mut [u8; RAM_BYTES],
-        gpu: &mut G,
+        dev: &mut DmaDevices<'_, G>,
     ) -> DmaStepResult {
         debug_assert!(ch < DMA_CHANNEL_COUNT);
         match reg_idx & 3 {
@@ -174,21 +266,8 @@ impl DmaController {
                 };
                 self.channels[ch].chcr = masked;
 
-                let channel_enabled = ((self.dpcr >> (ch * 4 + 3)) & 1) != 0;
-                let start_busy = (masked & (1 << 24)) != 0;
-                let sync_mode = (masked >> 9) & 3;
-                let manual_trigger = (masked & (1 << 28)) != 0;
-                // SyncMode 0 starts on manual trigger (bit 28) OR an active hardware DREQ line
-                // (DMA2 GPU asserts DREQ in GPUSTAT.25; DMA6 OTC has no hardware DREQ line!).
-                let hw_dreq = ch == 2 && (gpu.read_gpustat() & (1 << 25)) != 0;
-                let trigger_ok = if sync_mode == 0 {
-                    manual_trigger || hw_dreq
-                } else {
-                    true
-                };
-
-                if channel_enabled && start_busy && trigger_ok {
-                    self.start_channel_transfer(ch, ram, gpu)
+                if self.channel_can_start(ch, dev) {
+                    self.start_channel_transfer(ch, dev)
                 } else {
                     DmaStepResult::default()
                 }
@@ -200,8 +279,7 @@ impl DmaController {
     fn start_channel_transfer<G: GpuBackend>(
         &mut self,
         ch: usize,
-        ram: &mut [u8; RAM_BYTES],
-        gpu: &mut G,
+        dev: &mut DmaDevices<'_, G>,
     ) -> DmaStepResult {
         let chcr = self.channels[ch].chcr;
         let sync_mode = (chcr >> 9) & 3;
@@ -209,6 +287,96 @@ impl DmaController {
         let step_bytes: u32 = if (chcr & 2) != 0 { (-4i32) as u32 } else { 4 };
 
         match ch {
+            // DMA0: MDECin (RAM -> MDEC0 command/parameter FIFO)
+            0 => {
+                let words = if sync_mode == 1 {
+                    let bs = match self.channels[0].bcr & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    };
+                    let ba = match (self.channels[0].bcr >> 16) & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    };
+                    bs.saturating_mul(ba).min(MAX_DMA_BLOCK_WORDS)
+                } else {
+                    match self.channels[0].bcr & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    }
+                    .min(MAX_DMA_BLOCK_WORDS)
+                };
+
+                let mut addr = self.channels[0].madr & 0x001F_FFFC;
+                if from_ram {
+                    for _ in 0..words {
+                        let off = (addr & 0x001F_FFFC) as usize;
+                        let word = u32::from_le_bytes([
+                            dev.ram[off],
+                            dev.ram[off + 1],
+                            dev.ram[off + 2],
+                            dev.ram[off + 3],
+                        ]);
+                        dev.mdec.write_command_or_param(word);
+                        addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
+                    }
+                }
+                if sync_mode == 1 {
+                    self.channels[0].madr = addr;
+                    self.channels[0].bcr &= 0x0000_FFFF;
+                }
+                let mut irq3 = self.complete_channel(0);
+                // If DMA1 (MDECout) was armed before DMA0 fed data, drain newly decoded words now!
+                irq3 |= self.pump_mdec_out(dev.ram, dev.mdec);
+                DmaStepResult {
+                    irq3_pulse: irq3,
+                    resume_delay_cycles: None,
+                    spu_dma_delay_cycles: None,
+                }
+            }
+
+            // DMA1: MDECout (MDEC0 decoded output FIFO -> RAM; supports arming before DMA0!)
+            1 => {
+                let words = if sync_mode == 1 {
+                    let bs = match self.channels[1].bcr & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    };
+                    let ba = match (self.channels[1].bcr >> 16) & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    };
+                    bs.saturating_mul(ba).min(MAX_DMA_BLOCK_WORDS)
+                } else {
+                    match self.channels[1].bcr & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    }
+                    .min(MAX_DMA_BLOCK_WORDS)
+                };
+
+                if !from_ram {
+                    self.active_mdec_out = Some(ActiveMdecOutDma {
+                        addr: self.channels[1].madr & 0x001F_FFFC,
+                        words_remaining: words,
+                        step_bytes,
+                        sync_mode,
+                    });
+                    let irq3 = self.pump_mdec_out(dev.ram, dev.mdec);
+                    DmaStepResult {
+                        irq3_pulse: irq3,
+                        resume_delay_cycles: None,
+                        spu_dma_delay_cycles: None,
+                    }
+                } else {
+                    DmaStepResult {
+                        irq3_pulse: self.complete_channel(1),
+                        resume_delay_cycles: None,
+                        spu_dma_delay_cycles: None,
+                    }
+                }
+            }
+
             // DMA2: GPU (Burst SyncMode=0, Request/Block SyncMode=1, or Linked-List SyncMode=2)
             2 => match sync_mode {
                 0 => {
@@ -223,19 +391,19 @@ impl DmaController {
                         for _ in 0..words {
                             let off = (addr & 0x001F_FFFC) as usize;
                             let word = u32::from_le_bytes([
-                                ram[off],
-                                ram[off + 1],
-                                ram[off + 2],
-                                ram[off + 3],
+                                dev.ram[off],
+                                dev.ram[off + 1],
+                                dev.ram[off + 2],
+                                dev.ram[off + 3],
                             ]);
-                            gpu.write_gp0(word);
+                            dev.gpu.write_gp0(word);
                             addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                         }
                     } else {
                         for _ in 0..words {
-                            let word = gpu.read_gpuread();
+                            let word = dev.gpu.read_gpuread();
                             let off = (addr & 0x001F_FFFC) as usize;
-                            ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                            dev.ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
                             addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                         }
                     }
@@ -243,6 +411,7 @@ impl DmaController {
                     DmaStepResult {
                         irq3_pulse: self.complete_channel(2),
                         resume_delay_cycles: None,
+                        spu_dma_delay_cycles: None,
                     }
                 }
                 1 => {
@@ -261,19 +430,19 @@ impl DmaController {
                         for _ in 0..words {
                             let off = (addr & 0x001F_FFFC) as usize;
                             let word = u32::from_le_bytes([
-                                ram[off],
-                                ram[off + 1],
-                                ram[off + 2],
-                                ram[off + 3],
+                                dev.ram[off],
+                                dev.ram[off + 1],
+                                dev.ram[off + 2],
+                                dev.ram[off + 3],
                             ]);
-                            gpu.write_gp0(word);
+                            dev.gpu.write_gp0(word);
                             addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                         }
                     } else {
                         for _ in 0..words {
-                            let word = gpu.read_gpuread();
+                            let word = dev.gpu.read_gpuread();
                             let off = (addr & 0x001F_FFFC) as usize;
-                            ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                            dev.ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
                             addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                         }
                     }
@@ -283,6 +452,7 @@ impl DmaController {
                     DmaStepResult {
                         irq3_pulse: self.complete_channel(2),
                         resume_delay_cycles: None,
+                        spu_dma_delay_cycles: None,
                     }
                 }
                 2 if from_ram => {
@@ -290,13 +460,118 @@ impl DmaController {
                         next_addr: self.channels[2].madr & 0x00FF_FFFF,
                         total_nodes: 0,
                     });
-                    self.step_gpu_linked_list(ram, gpu)
+                    self.step_gpu_linked_list(dev.ram, dev.gpu)
                 }
                 _ => DmaStepResult {
                     irq3_pulse: self.complete_channel(2),
                     resume_delay_cycles: None,
+                    spu_dma_delay_cycles: None,
                 },
             },
+
+            // DMA3: CD-ROM (CD-ROM DataFIFO -> Main RAM; SyncMode 0 Burst or SyncMode 1 Block)
+            3 => {
+                let words = if sync_mode == 1 {
+                    let bs = match self.channels[3].bcr & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    };
+                    let ba = match (self.channels[3].bcr >> 16) & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    };
+                    bs.saturating_mul(ba).min(MAX_DMA_BLOCK_WORDS)
+                } else {
+                    match self.channels[3].bcr & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    }
+                    .min(MAX_DMA_BLOCK_WORDS)
+                };
+
+                let mut addr = self.channels[3].madr & 0x001F_FFFC;
+                if !from_ram {
+                    for _ in 0..words {
+                        let word = dev.cdrom.read_dma_word();
+                        let off = (addr & 0x001F_FFFC) as usize;
+                        dev.ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                        addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
+                    }
+                }
+                if sync_mode == 1 {
+                    self.channels[3].madr = addr;
+                    self.channels[3].bcr &= 0x0000_FFFF;
+                }
+                DmaStepResult {
+                    irq3_pulse: self.complete_channel(3),
+                    resume_delay_cycles: None,
+                    spu_dma_delay_cycles: None,
+                }
+            }
+
+            // DMA4: SPU (Bidirectional RAM <-> 512 KB SPU RAM via SyncMode 0 Burst or SyncMode 1 Block)
+            4 => {
+                if sync_mode == 1 {
+                    let bs = match self.channels[4].bcr & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    };
+                    let ba = match (self.channels[4].bcr >> 16) & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    };
+                    let words = bs.saturating_mul(ba).min(MAX_DMA_BLOCK_WORDS);
+                    let addr = self.channels[4].madr & 0x001F_FFFC;
+                    // On PS1 hardware, SyncMode 1 SPU DMA interleaves with CPU execution across the
+                    // 16-bit SPU bus (~16 CPU cycles per 32-bit word), keeping CHCR.24 busy until done.
+                    let delay = (u64::from(words) * 16).max(64);
+                    dev.spu.set_dma_busy(true);
+                    self.active_spu_dma = Some(ActiveSpuDma {
+                        addr,
+                        words,
+                        step_bytes,
+                        from_ram,
+                    });
+                    self.pending_spu_dma_delay = Some(delay);
+                    DmaStepResult {
+                        irq3_pulse: false,
+                        resume_delay_cycles: None,
+                        spu_dma_delay_cycles: Some(delay),
+                    }
+                } else {
+                    let words = match self.channels[4].bcr & 0xFFFF {
+                        0 => 0x1_0000u32,
+                        n => n,
+                    }
+                    .min(MAX_DMA_BLOCK_WORDS);
+                    let mut addr = self.channels[4].madr & 0x001F_FFFC;
+                    if from_ram {
+                        for _ in 0..words {
+                            let off = (addr & 0x001F_FFFC) as usize;
+                            let word = u32::from_le_bytes([
+                                dev.ram[off],
+                                dev.ram[off + 1],
+                                dev.ram[off + 2],
+                                dev.ram[off + 3],
+                            ]);
+                            dev.spu.dma_write_word(word);
+                            addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
+                        }
+                    } else {
+                        for _ in 0..words {
+                            let word = dev.spu.dma_read_word();
+                            let off = (addr & 0x001F_FFFC) as usize;
+                            dev.ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                            addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
+                        }
+                    }
+                    DmaStepResult {
+                        irq3_pulse: self.complete_channel(4),
+                        resume_delay_cycles: None,
+                        spu_dma_delay_cycles: None,
+                    }
+                }
+            }
 
             // DMA6: OTC (Reverse Ordering Table Clear in RAM)
             6 => {
@@ -313,18 +588,18 @@ impl DmaController {
                         addr.wrapping_sub(4) & 0x001F_FFFF
                     };
                     let off = addr as usize;
-                    ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                    dev.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
                     addr = addr.wrapping_sub(4) & 0x001F_FFFC;
                 }
                 DmaStepResult {
                     irq3_pulse: self.complete_channel(6),
                     resume_delay_cycles: None,
+                    spu_dma_delay_cycles: None,
                 }
             }
 
-            // DMA0 (MDECin), DMA1 (MDECout), DMA3 (CDROM), DMA4 (SPU), DMA5 (PIO)
-            // Phase 2 completes channel register semantics cleanly (Phase 3 wires real payloads).
-            0 | 1 | 3 | 4 | 5 => {
+            // DMA5 (PIO expansion)
+            5 => {
                 if sync_mode == 1 {
                     let bs = match self.channels[ch].bcr & 0xFFFF {
                         0 => 0x1_0000u32,
@@ -339,7 +614,7 @@ impl DmaController {
                         let mut addr = self.channels[ch].madr & 0x001F_FFFC;
                         for _ in 0..words {
                             let off = (addr & 0x001F_FFFC) as usize;
-                            ram[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                            dev.ram[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
                             addr = addr.wrapping_add(step_bytes) & 0x001F_FFFC;
                         }
                         self.channels[ch].madr = addr;
@@ -353,6 +628,7 @@ impl DmaController {
                 DmaStepResult {
                     irq3_pulse: self.complete_channel(ch),
                     resume_delay_cycles: None,
+                    spu_dma_delay_cycles: None,
                 }
             }
             _ => unreachable!("DMA channel index always < 7"),
@@ -389,6 +665,7 @@ impl DmaController {
                 return DmaStepResult {
                     irq3_pulse: self.complete_channel(2),
                     resume_delay_cycles: None,
+                    spu_dma_delay_cycles: None,
                 };
             }
 
@@ -419,6 +696,7 @@ impl DmaController {
                 return DmaStepResult {
                     irq3_pulse: self.complete_channel(2),
                     resume_delay_cycles: None,
+                    spu_dma_delay_cycles: None,
                 };
             }
         }
@@ -430,6 +708,7 @@ impl DmaController {
             return DmaStepResult {
                 irq3_pulse: self.complete_channel(2),
                 resume_delay_cycles: None,
+                spu_dma_delay_cycles: None,
             };
         }
 
@@ -440,6 +719,66 @@ impl DmaController {
         DmaStepResult {
             irq3_pulse: false,
             resume_delay_cycles: Some(delay),
+            spu_dma_delay_cycles: None,
+        }
+    }
+
+    /// Completes a scheduled `DMA4` (`SPU`) SyncMode 1 block transfer once its bus delay expires.
+    pub fn finish_spu_dma(&mut self, ram: &mut [u8; RAM_BYTES], spu: &mut Spu) -> bool {
+        let Some(job) = self.active_spu_dma.take() else {
+            return false;
+        };
+        let mut addr = job.addr;
+        if job.from_ram {
+            for _ in 0..job.words {
+                let off = (addr & 0x001F_FFFC) as usize;
+                let word = u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+                spu.dma_write_word(word);
+                addr = addr.wrapping_add(job.step_bytes) & 0x001F_FFFC;
+            }
+        } else {
+            for _ in 0..job.words {
+                let word = spu.dma_read_word();
+                let off = (addr & 0x001F_FFFC) as usize;
+                ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                addr = addr.wrapping_add(job.step_bytes) & 0x001F_FFFC;
+            }
+        }
+        self.channels[4].madr = addr;
+        self.channels[4].bcr &= 0x0000_FFFF;
+        spu.set_dma_busy(false);
+        self.complete_channel(4)
+    }
+
+    /// Cancels any armed `DMA1` (`MDECout`) wait when software issues a hard MDEC reset.
+    #[inline]
+    pub fn cancel_mdec_out(&mut self) {
+        self.active_mdec_out = None;
+    }
+
+    /// Drains decoded words from `mdec` into an armed `DMA1` (`MDECout`) transfer, completing
+    /// channel 1 and returning `true` if `IRQ3` pulsed once all requested words are written.
+    pub fn pump_mdec_out(&mut self, ram: &mut [u8; RAM_BYTES], mdec: &mut Mdec) -> bool {
+        let Some(mut job) = self.active_mdec_out else {
+            return false;
+        };
+        while job.words_remaining > 0 && mdec.out_fifo_len() > 0 {
+            let word = mdec.read_data();
+            let off = (job.addr & 0x001F_FFFC) as usize;
+            ram[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            job.addr = job.addr.wrapping_add(job.step_bytes) & 0x001F_FFFC;
+            job.words_remaining -= 1;
+        }
+        if job.words_remaining == 0 {
+            self.active_mdec_out = None;
+            if job.sync_mode == 1 {
+                self.channels[1].madr = job.addr;
+                self.channels[1].bcr &= 0x0000_FFFF;
+            }
+            self.complete_channel(1)
+        } else {
+            self.active_mdec_out = Some(job);
+            false
         }
     }
 }
@@ -459,21 +798,31 @@ mod tests {
         let mut dma = DmaController::new();
         let mut ram = alloc_ram();
         let mut gpu = SoftwareGpu::new();
+        let mut spu = Spu::new();
+        let mut cdrom = CdRom::new();
+        let mut mdec = Mdec::new();
+        let mut dev = DmaDevices {
+            ram: &mut ram,
+            gpu: &mut gpu,
+            spu: &mut spu,
+            cdrom: &mut cdrom,
+            mdec: &mut mdec,
+        };
 
         // Enable DMA6 master in DPCR (bit 27) and DMA6 IRQ + Master IRQ in DICR
-        dma.write_dpcr(0x0800_0000);
+        dma.set_dpcr_raw(0x0800_0000);
         assert!(!dma.write_dicr((1 << 23) | (1 << 22))); // No flags yet -> bit 31 = 0
         assert_eq!(dma.dicr() & (1 << 31), 0);
 
         // Trigger DMA6 OTC -> sets flag bit 30 -> DICR.31 rises 0->1 -> irq3_pulse = true!
-        dma.write_channel(6, 0, 0x1004, &mut ram, &mut gpu);
-        dma.write_channel(6, 1, 2, &mut ram, &mut gpu);
-        let res1 = dma.write_channel(6, 2, 0x1100_0002, &mut ram, &mut gpu);
+        dma.write_channel(6, 0, 0x1004, &mut dev);
+        dma.write_channel(6, 1, 2, &mut dev);
+        let res1 = dma.write_channel(6, 2, 0x1100_0002, &mut dev);
         assert!(res1.irq3_pulse);
         assert_ne!(dma.dicr() & (1 << 31), 0);
 
         // Trigger DMA6 again WITHOUT acknowledging bit 30 -> DICR.31 stays 1 -> NO second pulse!
-        let res2 = dma.write_channel(6, 2, 0x1100_0002, &mut ram, &mut gpu);
+        let res2 = dma.write_channel(6, 2, 0x1100_0002, &mut dev);
         assert!(!res2.irq3_pulse);
 
         // Write-1-to-acknowledge bit 30 clears DICR.31 back to 0; Force IRQ bit 15 rises 0->1!
@@ -488,6 +837,9 @@ mod tests {
         let mut dma = DmaController::new();
         let mut ram = alloc_ram();
         let mut gpu = SoftwareGpu::new();
+        let mut spu = Spu::new();
+        let mut cdrom = CdRom::new();
+        let mut mdec = Mdec::new();
 
         // Issue GP0(A0h) 4x1 CPU->VRAM at (0, 0)
         gpu.write_gp0(0xA000_0000);
@@ -499,25 +851,32 @@ mod tests {
         ram[0x2004..0x2008].copy_from_slice(&0x4444_3333u32.to_le_bytes());
 
         // Enable DMA2 (bit 11 in DPCR) and send 1 block of 2 words (SyncMode=1, from_ram=1)
-        dma.write_dpcr(1 << 11);
-        dma.write_channel(2, 0, 0x2000, &mut ram, &mut gpu);
-        dma.write_channel(2, 1, (1 << 16) | 2, &mut ram, &mut gpu);
-        dma.write_channel(2, 2, 0x0100_0201, &mut ram, &mut gpu);
+        dma.set_dpcr_raw(1 << 11);
+        let mut dev = DmaDevices {
+            ram: &mut ram,
+            gpu: &mut gpu,
+            spu: &mut spu,
+            cdrom: &mut cdrom,
+            mdec: &mut mdec,
+        };
+        dma.write_channel(2, 0, 0x2000, &mut dev);
+        dma.write_channel(2, 1, (1 << 16) | 2, &mut dev);
+        dma.write_channel(2, 2, 0x0100_0201, &mut dev);
 
-        assert_eq!(&gpu.vram()[0..4], &[0x1111, 0x2222, 0x3333, 0x4444]);
+        assert_eq!(&dev.gpu.vram()[0..4], &[0x1111, 0x2222, 0x3333, 0x4444]);
         assert_eq!(dma.channel(2).madr, 0x2008);
         assert_eq!(dma.channel(2).bcr >> 16, 0);
 
         // Now read back via GP0(C0h) + DMA2 SyncMode=1 to_ram=0 into RAM 0x3000
-        gpu.write_gp0(0xC000_0000);
-        gpu.write_gp0(0x0000_0000);
-        gpu.write_gp0((1 << 16) | 4);
+        dev.gpu.write_gp0(0xC000_0000);
+        dev.gpu.write_gp0(0x0000_0000);
+        dev.gpu.write_gp0((1 << 16) | 4);
 
-        dma.write_channel(2, 0, 0x3000, &mut ram, &mut gpu);
-        dma.write_channel(2, 1, (1 << 16) | 2, &mut ram, &mut gpu);
-        dma.write_channel(2, 2, 0x0100_0200, &mut ram, &mut gpu);
+        dma.write_channel(2, 0, 0x3000, &mut dev);
+        dma.write_channel(2, 1, (1 << 16) | 2, &mut dev);
+        dma.write_channel(2, 2, 0x0100_0200, &mut dev);
 
-        assert_eq!(&ram[0x3000..0x3008], &ram[0x2000..0x2008]);
+        assert_eq!(&dev.ram[0x3000..0x3008], &dev.ram[0x2000..0x2008]);
     }
 
     #[test]
@@ -525,13 +884,23 @@ mod tests {
         let mut dma = DmaController::new();
         let mut ram = alloc_ram();
         let mut gpu = SoftwareGpu::new();
+        let mut spu = Spu::new();
+        let mut cdrom = CdRom::new();
+        let mut mdec = Mdec::new();
 
         // Build a 1-node cyclic linked list at 0x1000 pointing back to itself (0 words payload)
         ram[0x1000..0x1004].copy_from_slice(&0x0000_1000u32.to_le_bytes());
 
-        dma.write_dpcr(1 << 11);
-        dma.write_channel(2, 0, 0x1000, &mut ram, &mut gpu);
-        let mut res = dma.write_channel(2, 2, 0x0100_0401, &mut ram, &mut gpu);
+        dma.set_dpcr_raw(1 << 11);
+        let mut dev = DmaDevices {
+            ram: &mut ram,
+            gpu: &mut gpu,
+            spu: &mut spu,
+            cdrom: &mut cdrom,
+            mdec: &mut mdec,
+        };
+        dma.write_channel(2, 0, 0x1000, &mut dev);
+        let mut res = dma.write_channel(2, 2, 0x0100_0401, &mut dev);
         assert!(
             res.resume_delay_cycles.is_some(),
             "long/cyclic chain must yield slice"
@@ -540,7 +909,7 @@ mod tests {
         // Resume slices until hard MAX_DMA_CHAIN_NODES safety bound finishes it
         let mut slices = 0usize;
         while res.resume_delay_cycles.is_some() {
-            res = dma.step_gpu_linked_list(&ram, &mut gpu);
+            res = dma.step_gpu_linked_list(dev.ram, dev.gpu);
             slices += 1;
             assert!(slices <= (MAX_DMA_CHAIN_NODES / DMA_SLICE_MAX_NODES) + 2);
         }
@@ -552,6 +921,9 @@ mod tests {
         let mut dma = DmaController::new();
         let mut ram = alloc_ram();
         let mut gpu = SoftwareGpu::new();
+        let mut spu = Spu::new();
+        let mut cdrom = CdRom::new();
+        let mut mdec = Mdec::new();
 
         // Issue GP0(A0h) 4x1 CPU->VRAM at (16, 0)
         gpu.write_gp0(0xA000_0000);
@@ -562,12 +934,19 @@ mod tests {
         ram[0x4004..0x4008].copy_from_slice(&0x1234_5678u32.to_le_bytes());
 
         // Enable DMA2 and fire SyncMode=0 (burst) + manual trigger (bit 28) + start (bit 24) + from_ram (bit 0)
-        dma.write_dpcr(1 << 11);
-        dma.write_channel(2, 0, 0x4000, &mut ram, &mut gpu);
-        dma.write_channel(2, 1, 2, &mut ram, &mut gpu);
-        dma.write_channel(2, 2, 0x1100_0001, &mut ram, &mut gpu);
+        dma.set_dpcr_raw(1 << 11);
+        let mut dev = DmaDevices {
+            ram: &mut ram,
+            gpu: &mut gpu,
+            spu: &mut spu,
+            cdrom: &mut cdrom,
+            mdec: &mut mdec,
+        };
+        dma.write_channel(2, 0, 0x4000, &mut dev);
+        dma.write_channel(2, 1, 2, &mut dev);
+        dma.write_channel(2, 2, 0x1100_0001, &mut dev);
 
-        assert_eq!(&gpu.vram()[16..20], &[0xAAAA, 0x5555, 0x5678, 0x1234]);
+        assert_eq!(&dev.gpu.vram()[16..20], &[0xAAAA, 0x5555, 0x5678, 0x1234]);
         assert_eq!(
             dma.channel(2).madr,
             0x4000,
@@ -579,9 +958,93 @@ mod tests {
             "SyncMode 0 preserves BCR on hardware"
         );
         assert_ne!(
-            gpu.read_gpustat() & (1 << 26),
+            dev.gpu.read_gpustat() & (1 << 26),
             0,
             "GPU must return to Ready-for-Cmd after burst CPU->VRAM transfer"
+        );
+    }
+
+    #[test]
+    fn dma4_spu_roundtrips_payload_between_main_ram_and_spu_ram() {
+        let mut dma = DmaController::new();
+        let mut ram = alloc_ram();
+        let mut gpu = SoftwareGpu::new();
+        let mut spu = Spu::new();
+        let mut cdrom = CdRom::new();
+        let mut mdec = Mdec::new();
+
+        let msg = b"Hello there   :)";
+        ram[0x5000..0x5010].copy_from_slice(msg);
+
+        // Enable DMA4 (bit 19 in DPCR)
+        dma.set_dpcr_raw(1 << 19);
+
+        // Write 4 words (16 bytes) from Main RAM 0x5000 -> SPU RAM 0x1010 (0x0202 * 8)
+        spu.write16(0x1F80_1DA6, 0x0202);
+        spu.write16(0x1F80_1DAA, 0xC020); // DMA write mode
+        let mut dev = DmaDevices {
+            ram: &mut ram,
+            gpu: &mut gpu,
+            spu: &mut spu,
+            cdrom: &mut cdrom,
+            mdec: &mut mdec,
+        };
+        dma.write_channel(4, 0, 0x5000, &mut dev);
+        dma.write_channel(4, 1, (1 << 16) | 4, &mut dev);
+        let w_res = dma.write_channel(4, 2, 0x0100_0201, &mut dev);
+        assert!(w_res.spu_dma_delay_cycles.is_some());
+        assert_ne!(dma.channel(4).chcr & (1 << 24), 0); // Busy during transfer
+        dma.finish_spu_dma(dev.ram, dev.spu);
+        assert_eq!(dma.channel(4).chcr & (1 << 24), 0);
+        assert_eq!(&dev.spu.ram()[0x1010..0x1020], msg);
+
+        // Read back 4 words from SPU RAM 0x1010 -> Main RAM 0x6000
+        dev.spu.write16(0x1F80_1DA6, 0x0202);
+        dev.spu.write16(0x1F80_1DAA, 0xC030); // DMA read mode
+        dma.write_channel(4, 0, 0x6000, &mut dev);
+        dma.write_channel(4, 1, (1 << 16) | 4, &mut dev);
+        let r_res = dma.write_channel(4, 2, 0x0100_0200, &mut dev);
+        assert!(r_res.spu_dma_delay_cycles.is_some());
+        dma.finish_spu_dma(dev.ram, dev.spu);
+        assert_eq!(&dev.ram[0x6000..0x6010], msg);
+    }
+
+    #[test]
+    fn dpcr_enable_starts_channel_already_armed_in_chcr() {
+        let mut dma = DmaController::new();
+        let mut ram = alloc_ram();
+        let mut gpu = SoftwareGpu::new();
+        let mut spu = Spu::new();
+        let mut cdrom = CdRom::new();
+        let mut mdec = Mdec::new();
+
+        ram[0x1000..0x1004].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        spu.write16(0x1F80_1DA6, 0x0400); // 0x2000
+        spu.write16(0x1F80_1DAA, 0x8020); // DMA write mode
+
+        let mut dev = DmaDevices {
+            ram: &mut ram,
+            gpu: &mut gpu,
+            spu: &mut spu,
+            cdrom: &mut cdrom,
+            mdec: &mut mdec,
+        };
+        // Arm DMA4 CHCR BEFORE enabling bit 19 in DPCR (exact PlayADPCMSample.asm sequence!)
+        dma.write_channel(4, 0, 0x1000, &mut dev);
+        dma.write_channel(4, 1, (1 << 16) | 1, &mut dev);
+        let pre = dma.write_channel(4, 2, 0x0100_0201, &mut dev);
+        assert!(pre.spu_dma_delay_cycles.is_none());
+
+        // Enabling DMA4 in DPCR must immediately start the armed transfer and raise SPUSTAT.10!
+        let post = dma.write_dpcr(1 << 19, &mut dev);
+        assert!(post.spu_dma_delay_cycles.is_some());
+        assert_ne!(dev.spu.spustat() & (1 << 10), 0);
+
+        dma.finish_spu_dma(dev.ram, dev.spu);
+        assert_eq!(dev.spu.spustat() & (1 << 10), 0);
+        assert_eq!(
+            &dev.spu.ram()[0x2000..0x2004],
+            &0xCAFE_BABEu32.to_le_bytes()
         );
     }
 }

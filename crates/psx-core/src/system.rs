@@ -1,11 +1,16 @@
 use crate::bus::{Bus, GpuBackend, NullGpu, RAM_BYTES};
 use crate::cpu::Cpu;
+use crate::disc::DiscSource;
 use crate::exe::{BIOS_SHELL_ENTRY_PC, PsxExe};
 use crate::gpu::{DisplayInfo, SoftwareGpu};
+use crate::savestate::{
+    SaveStateError, compute_state_hash_crc32, decode_savestate, encode_savestate,
+};
 use crate::scheduler::{
     EventKind, EventScheduler, MAX_CPU_SLICE_CYCLES, NTSC_CYCLES_PER_FRAME, ScheduledEvent,
 };
-use crate::sio0::PadState;
+use crate::sio0::{ControllerKind, MemoryCard, PadState, RumbleState};
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -141,6 +146,8 @@ impl<G: GpuBackend> System<G> {
         let mut scheduler = EventScheduler::new();
         let first_hblank = bus.gpu.next_hblank_start_cycles();
         scheduler.schedule(first_hblank, EventKind::GpuHblankStart);
+        let first_spu = bus.spu.catchup_period_cycles();
+        scheduler.schedule(first_spu, EventKind::SpuCatchUp);
         Self {
             cpu: Cpu::new_reset(),
             bus,
@@ -165,6 +172,49 @@ impl<G: GpuBackend> System<G> {
         self.bus.set_pad_state(pad);
     }
 
+    /// Updates Controller Port 1 or 2 (`port = 0 | 1`) button & analog stick state.
+    #[inline(always)]
+    pub fn set_port_pad_state(&mut self, port: usize, pad: PadState) {
+        self.bus.set_port_pad_state(port, pad);
+    }
+
+    /// Configures controller hardware type on Port 1 or 2.
+    #[inline(always)]
+    pub fn set_controller_kind(&mut self, port: usize, kind: ControllerKind) {
+        self.bus.set_controller_kind(port, kind);
+    }
+
+    /// Reads DualShock rumble motor intensities for Port 1 or 2.
+    #[inline(always)]
+    #[must_use]
+    pub const fn rumble_state(&self, port: usize) -> RumbleState {
+        self.bus.rumble_state(port)
+    }
+
+    /// Accesses Memory Card Slot 1 (`slot = 0`) or Slot 2 (`slot = 1`).
+    #[inline(always)]
+    #[must_use]
+    pub fn memcard(&self, slot: usize) -> &MemoryCard {
+        self.bus.memcard(slot)
+    }
+
+    /// Mutably accesses Memory Card Slot 1 (`slot = 0`) or Slot 2 (`slot = 1`).
+    #[inline(always)]
+    #[must_use]
+    pub fn memcard_mut(&mut self, slot: usize) -> &mut MemoryCard {
+        self.bus.memcard_mut(slot)
+    }
+
+    /// Inserts a formatted blank or raw 128 KB Memory Card into Slot 1 (`0`) or Slot 2 (`1`).
+    pub fn load_memcard_image(&mut self, slot: usize, image: &[u8]) -> Result<(), &'static str> {
+        self.bus.memcard_mut(slot).load_image(image)
+    }
+
+    /// Inserts a freshly formatted blank 128 KB Memory Card into Slot 1 (`0`) or Slot 2 (`1`).
+    pub fn insert_blank_memcard(&mut self, slot: usize) {
+        *self.bus.memcard_mut(slot) = MemoryCard::new_formatted();
+    }
+
     /// Returns current active display metadata (resolution, PAR, NTSC/PAL, 15/24-bit).
     #[inline]
     #[must_use]
@@ -182,6 +232,30 @@ impl<G: GpuBackend> System<G> {
     #[inline]
     pub fn render_vram_rgba8(&self, out: &mut [u8]) {
         self.bus.gpu.render_vram_rgba8(out);
+    }
+
+    /// Catches SPU up to the current master clock and drains 44.1 kHz stereo PCM samples into `out`.
+    pub fn drain_audio_samples(&mut self, out: &mut Vec<(i16, i16)>) -> usize {
+        self.bus.on_spu_catchup(self.scheduler.now());
+        self.bus.spu.drain_audio_samples(out)
+    }
+
+    /// Inserts a CD-ROM image prior to boot.
+    pub fn insert_disc(&mut self, disc: Box<dyn DiscSource>) {
+        self.bus.insert_disc_initial(disc);
+    }
+
+    /// Swaps the current CD-ROM image at runtime (lid open -> insert new disc).
+    pub fn swap_disc(&mut self, disc: Box<dyn DiscSource>) {
+        self.bus.eject_disc();
+        self.bus.insert_disc_swap(disc);
+        self.scheduler.cancel(EventKind::CdRomSector);
+    }
+
+    /// Ejects the current disc and opens the CD-ROM lid at runtime.
+    pub fn eject_disc(&mut self) {
+        self.bus.eject_disc();
+        self.scheduler.cancel(EventKind::CdRomSector);
     }
 
     /// Enables or resizes the fixed-capacity instruction trace ring buffer.
@@ -202,6 +276,8 @@ impl<G: GpuBackend> System<G> {
         let first_hblank = self.bus.gpu.next_hblank_start_cycles();
         self.scheduler
             .schedule(first_hblank, EventKind::GpuHblankStart);
+        let first_spu = self.bus.spu.catchup_period_cycles();
+        self.scheduler.schedule(first_spu, EventKind::SpuCatchUp);
         self.frame_count = 0;
         self.exe_sideloaded = false;
         Ok(())
@@ -328,6 +404,25 @@ impl<G: GpuBackend> System<G> {
         }
         if let Some(delay) = self.bus.take_dma_resume_delay() {
             self.scheduler.schedule(delay, EventKind::DmaSliceResume);
+        }
+        if let Some(delay) = self.bus.take_spu_dma_delay() {
+            self.scheduler.schedule(delay, EventKind::SpuDmaComplete);
+        }
+        if let Some(delay) = self.bus.cdrom.take_cmd_delay() {
+            self.scheduler.schedule(delay, EventKind::CdRomIrq);
+        }
+        if self.bus.cdrom.take_cancel_sector_event() {
+            self.scheduler.cancel(EventKind::CdRomSector);
+        }
+        if let Some(delay) = self.bus.cdrom.take_sector_delay() {
+            self.scheduler.schedule(delay, EventKind::CdRomSector);
+        }
+        if let Some(delay) = self.bus.mdec.take_complete_delay() {
+            self.scheduler.schedule(delay, EventKind::MdecComplete);
+        }
+        if self.bus.spu.take_schedule_dirty() {
+            let period = self.bus.spu.catchup_period_cycles();
+            self.scheduler.schedule(period, EventKind::SpuCatchUp);
         }
         if self.bus.timers.any_schedule_dirty() {
             let dot_div = self.bus.gpu.dotclock_divider();
@@ -477,8 +572,50 @@ impl<G: GpuBackend> System<G> {
                     self.scheduler.schedule(delay, EventKind::DmaSliceResume);
                 }
             }
-            _ => {}
+            EventKind::SpuDmaComplete => {
+                self.bus.on_spu_dma_complete(now);
+            }
+            EventKind::SpuCatchUp => {
+                self.bus.on_spu_catchup(now);
+                let period = self.bus.spu.catchup_period_cycles();
+                self.scheduler.schedule(period, EventKind::SpuCatchUp);
+            }
+            EventKind::CdRomIrq => {
+                self.bus.on_cdrom_cmd_event(now);
+                if self.bus.has_sched_sync_pending() {
+                    self.sync_bus_scheduler_requests();
+                }
+            }
+            EventKind::CdRomSector => {
+                if let Some(next_delay) = self.bus.on_cdrom_sector_event(now) {
+                    self.scheduler.schedule(next_delay, EventKind::CdRomSector);
+                }
+            }
+            EventKind::MdecComplete => {
+                self.bus.mdec.on_complete_event();
+            }
         }
+    }
+
+    pub(crate) fn restore_runtime_counters(&mut self, frame_count: u64, exe_sideloaded: bool) {
+        self.frame_count = frame_count;
+        self.exe_sideloaded = exe_sideloaded;
+    }
+
+    /// Captures a complete, versioned, CRC-32 verified `postcard` save state (excluding BIOS/Disc).
+    pub fn save_state(&self) -> Result<Vec<u8>, SaveStateError> {
+        encode_savestate(self)
+    }
+
+    /// Validates and restores a complete, versioned save state (preserving loaded BIOS & Disc).
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), SaveStateError> {
+        decode_savestate(self, bytes)
+    }
+
+    /// Computes a deterministic IEEE CRC-32 digest across CPU, RAM, Scratchpad, VRAM, and SPU RAM.
+    #[must_use]
+    pub fn state_hash_crc32(&self) -> u32 {
+        compute_state_hash_crc32(self)
     }
 
     /// Serializes deterministic CPU + Scheduler state via `postcard` (`no_std + alloc` friendly).

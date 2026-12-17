@@ -1,7 +1,12 @@
+mod audio;
+
+use audio::AudioOutput;
 use bytemuck::{Pod, Zeroable};
 use psx_core::{
-    DisplayDepth, DisplayInfo, DisplayStandard, PadState, PsxExe, System, TtySink, pad_buttons,
+    DisplayDepth, DisplayInfo, DisplayStandard, MEMCARD_BYTES, PadState, PsxExe, System, TtySink,
+    pad_buttons,
 };
+use psx_disc::{DiscSet, open_disc_set};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -36,12 +41,10 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
-    // Fullscreen triangle covering NDC [-1, 1] x [-1, 1]
     let x = f32(i32(idx & 1u) * 4 - 1);
     let y = f32(i32((idx >> 1u) & 1u) * 4 - 1);
     var out: VsOut;
     out.pos = vec4<f32>(x, y, 0.0, 1.0);
-    // Map NDC -> centered 4:3 UV space (out-of-bounds [0,1] renders black pillar/letterboxing)
     let nx = x * u.scale_x;
     let ny = -y * u.scale_y;
     out.uv = vec2<f32>(nx * 0.5 + 0.5, ny * 0.5 + 0.5);
@@ -73,7 +76,6 @@ impl AspectUniforms {
         let win_aspect = w / h;
         let target_aspect = 4.0f32 / 3.0f32;
         if win_aspect > target_aspect {
-            // Window wider than 4:3 -> black pillarboxes left/right
             Self {
                 scale_x: win_aspect / target_aspect,
                 scale_y: 1.0,
@@ -81,7 +83,6 @@ impl AspectUniforms {
                 _pad1: 0.0,
             }
         } else {
-            // Window taller than 4:3 -> black letterboxes top/bottom
             Self {
                 scale_x: 1.0,
                 scale_y: target_aspect / win_aspect,
@@ -95,6 +96,8 @@ impl AspectUniforms {
 struct AppConfig {
     bios_path: PathBuf,
     exe_path: Option<PathBuf>,
+    disc_path: Option<PathBuf>,
+    memcard_path: Option<PathBuf>,
     exe_args: Vec<String>,
     show_tty: bool,
 }
@@ -103,6 +106,8 @@ impl AppConfig {
     fn parse_args() -> Result<Self, String> {
         let mut bios_path = None;
         let mut exe_path = None;
+        let mut disc_path = None;
+        let mut memcard_path = None;
         let mut exe_args = Vec::new();
         let mut show_tty = false;
 
@@ -116,6 +121,14 @@ impl AppConfig {
                 "--exe" => {
                     let val = args.next().ok_or("--exe requires a file path")?;
                     exe_path = Some(PathBuf::from(val));
+                }
+                "--disc" => {
+                    let val = args.next().ok_or("--disc requires a disc image path")?;
+                    disc_path = Some(PathBuf::from(val));
+                }
+                "--memcard" => {
+                    let val = args.next().ok_or("--memcard requires a .mcd/.mcr path")?;
+                    memcard_path = Some(PathBuf::from(val));
                 }
                 "--exe-arg" => {
                     let val = args.next().ok_or("--exe-arg requires an argument string")?;
@@ -136,6 +149,8 @@ impl AppConfig {
         Ok(Self {
             bios_path,
             exe_path,
+            disc_path,
+            memcard_path,
             exe_args,
             show_tty,
         })
@@ -144,9 +159,9 @@ impl AppConfig {
 
 fn print_usage() {
     println!(
-        "psx-app-desktop — Thin winit + wgpu PlayStation 1 Desktop Shell (1x Software GPU)\n\n\
+        "psx-app-desktop — Thin winit + wgpu + cpal PlayStation 1 Desktop Shell\n\n\
          USAGE:\n  \
-           psx-app-desktop --bios <path> [--exe <path>] [--exe-arg <str>] [--tty]\n\n\
+           psx-app-desktop --bios <path> [--disc <path>] [--exe <path>] [--memcard <path.mcd>] [--tty]\n\n\
          CONTROLS:\n  \
            Arrow Keys : D-Pad\n  \
            Z / X      : Cross / Circle\n  \
@@ -155,6 +170,10 @@ fn print_usage() {
            1 / 2      : L2 / R2\n  \
            Enter      : Start\n  \
            RightShift : Select\n  \
+           F5         : Quick Save State\n  \
+           F7         : Quick Load State\n  \
+           F8         : Undo Last Load State\n  \
+           F9         : Cycle / Swap Disc (.m3u playlist)\n  \
            Escape     : Quit"
     );
 }
@@ -504,7 +523,14 @@ struct DesktopApp {
     pad: PadState,
     window: Option<Arc<Window>>,
     presenter: Option<WgpuPresenter>,
-    /// Reusable CPU RGBA8 staging buffer (up to 640x480x4 bytes; zero per-frame allocations).
+    audio: Option<AudioOutput>,
+    audio_scratch: Vec<(i16, i16)>,
+    disc_set: Option<DiscSet>,
+    memcard_path: Option<PathBuf>,
+    savestate_path: PathBuf,
+    quick_state: Option<Vec<u8>>,
+    undo_load_state: Option<Vec<u8>>,
+    status_note: Option<(String, Instant)>,
     rgba_buf: Vec<u8>,
     last_info: DisplayInfo,
     next_frame_at: Instant,
@@ -513,7 +539,14 @@ struct DesktopApp {
 }
 
 impl DesktopApp {
-    fn new(sys: System, show_tty: bool) -> Self {
+    fn new(
+        sys: System,
+        show_tty: bool,
+        audio: Option<AudioOutput>,
+        disc_set: Option<DiscSet>,
+        memcard_path: Option<PathBuf>,
+        savestate_path: PathBuf,
+    ) -> Self {
         let now = Instant::now();
         Self {
             sys,
@@ -521,11 +554,121 @@ impl DesktopApp {
             pad: PadState::EMPTY,
             window: None,
             presenter: None,
+            audio,
+            audio_scratch: Vec::with_capacity(2_048),
+            disc_set,
+            memcard_path,
+            savestate_path,
+            quick_state: None,
+            undo_load_state: None,
+            status_note: None,
             rgba_buf: vec![0u8; 640 * 480 * 4],
             last_info: DisplayInfo::default(),
             next_frame_at: now,
             fps_window_start: now,
             fps_frames: 0,
+        }
+    }
+
+    fn set_note(&mut self, msg: String) {
+        eprintln!("[psx-app-desktop] {msg}");
+        self.status_note = Some((msg, Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn flush_memcard(&mut self, force: bool) {
+        let Some(mc_path) = self.memcard_path.clone() else {
+            return;
+        };
+        if !force && !self.sys.memcard(0).is_dirty() {
+            return;
+        }
+        if let Some(parent) = mc_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        match fs::write(&mc_path, self.sys.memcard(0).data()) {
+            Ok(()) => {
+                self.sys.memcard_mut(0).clear_dirty();
+                eprintln!(
+                    "[psx-app-desktop] Flushed Memory Card -> {}",
+                    mc_path.display()
+                );
+            }
+            Err(e) => eprintln!("[psx-app-desktop] Failed to flush Memory Card: {e}"),
+        }
+    }
+
+    fn quick_save(&mut self) {
+        match self.sys.save_state() {
+            Ok(blob) => {
+                let len = blob.len();
+                let _ = fs::write(&self.savestate_path, &blob);
+                self.quick_state = Some(blob);
+                self.flush_memcard(false);
+                self.set_note(format!(
+                    "Saved state ({len} B) -> {}",
+                    self.savestate_path.display()
+                ));
+            }
+            Err(e) => self.set_note(format!("Save state failed: {e}")),
+        }
+    }
+
+    fn quick_load(&mut self) {
+        let blob = if let Some(cached) = &self.quick_state {
+            cached.clone()
+        } else if let Ok(from_disk) = fs::read(&self.savestate_path) {
+            from_disk
+        } else {
+            self.set_note("No quick save state found (press F5 first)".to_string());
+            return;
+        };
+
+        // Capture live state before loading so F8 can undo an accidental F7!
+        if let Ok(prev) = self.sys.save_state() {
+            self.undo_load_state = Some(prev);
+        }
+
+        match self.sys.load_state(&blob) {
+            Ok(()) => self.set_note("Loaded quick state (F8 to undo)".to_string()),
+            Err(e) => self.set_note(format!("Load state failed: {e}")),
+        }
+    }
+
+    fn undo_load(&mut self) {
+        let Some(prev) = self.undo_load_state.take() else {
+            self.set_note("Nothing to undo (F8 restores state prior to F7)".to_string());
+            return;
+        };
+        match self.sys.load_state(&prev) {
+            Ok(()) => self.set_note("Undid last load state".to_string()),
+            Err(e) => self.set_note(format!("Undo load failed: {e}")),
+        }
+    }
+
+    fn cycle_disc(&mut self) {
+        let Some(set) = &mut self.disc_set else {
+            self.set_note("No disc mounted".to_string());
+            return;
+        };
+        if set.disc_count() < 2 {
+            self.set_note("Single-disc image (load an .m3u playlist to swap discs)".to_string());
+            return;
+        }
+        match set.cycle_next() {
+            Ok((idx, disc)) => {
+                let total = set.disc_count();
+                let name = set
+                    .current_path()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("disc")
+                    .to_string();
+                self.sys.swap_disc(disc);
+                self.set_note(format!("Swapped to Disc {}/{}: {name}", idx + 1, total));
+            }
+            Err(e) => self.set_note(format!("Disc swap failed: {e}")),
         }
     }
 
@@ -539,10 +682,26 @@ impl DesktopApp {
             DisplayStandard::Ntsc => "NTSC",
             DisplayStandard::Pal => "PAL",
         };
+        let note_suffix = if let Some((msg, until)) = &self.status_note {
+            if Instant::now() < *until {
+                format!(" | {msg}")
+            } else {
+                self.status_note = None;
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         window.set_title(&format!(
-            "RustStation One — {}x{} {depth} {std_name} | {fps:.1} FPS",
+            "RustStation One — {}x{} {depth} {std_name} | {fps:.1} FPS{note_suffix}",
             self.last_info.width, self.last_info.height
         ));
+    }
+}
+
+impl Drop for DesktopApp {
+    fn drop(&mut self) {
+        self.flush_memcard(false);
     }
 }
 
@@ -578,7 +737,10 @@ impl ApplicationHandler for DesktopApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.flush_memcard(false);
+                event_loop.exit();
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(p) = &mut self.presenter {
                     p.resize(new_size.width, new_size.height);
@@ -589,13 +751,36 @@ impl ApplicationHandler for DesktopApp {
                     KeyEvent {
                         physical_key: PhysicalKey::Code(code),
                         state,
+                        repeat,
                         ..
                     },
                 ..
             } => {
-                if code == KeyCode::Escape && state == ElementState::Pressed {
-                    event_loop.exit();
-                    return;
+                if state == ElementState::Pressed && !repeat {
+                    match code {
+                        KeyCode::Escape => {
+                            self.flush_memcard(false);
+                            event_loop.exit();
+                            return;
+                        }
+                        KeyCode::F5 => {
+                            self.quick_save();
+                            return;
+                        }
+                        KeyCode::F7 => {
+                            self.quick_load();
+                            return;
+                        }
+                        KeyCode::F8 => {
+                            self.undo_load();
+                            return;
+                        }
+                        KeyCode::F9 => {
+                            self.cycle_disc();
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 if let Some(btn) = map_keycode_to_pad(code) {
                     self.pad.set(btn, state == ElementState::Pressed);
@@ -604,6 +789,13 @@ impl ApplicationHandler for DesktopApp {
             }
             WindowEvent::RedrawRequested => {
                 self.sys.step_frame_with_tty(&mut self.tty);
+
+                self.audio_scratch.clear();
+                self.sys.drain_audio_samples(&mut self.audio_scratch);
+                if let Some(audio) = &mut self.audio {
+                    audio.push_samples(&self.audio_scratch);
+                }
+
                 let info = self.sys.display_info();
                 let need = info.rgba8_byte_len();
                 if self.rgba_buf.len() < need {
@@ -621,6 +813,7 @@ impl ApplicationHandler for DesktopApp {
                     self.update_title(fps);
                     self.fps_frames = 0;
                     self.fps_window_start = Instant::now();
+                    self.flush_memcard(false);
                 }
             }
             _ => {}
@@ -634,7 +827,6 @@ impl ApplicationHandler for DesktopApp {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
-            // Prevent runaway spiral if host stalled > 2 frames
             let next = self.next_frame_at + frame_dur;
             self.next_frame_at = if now > next + frame_dur {
                 now + frame_dur
@@ -653,6 +845,51 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     sys.load_bios(&bios_bytes)
         .map_err(|e| format!("invalid BIOS `{}`: {e}", cfg.bios_path.display()))?;
 
+    let mut disc_set = None;
+    if let Some(disc_path) = &cfg.disc_path {
+        let (set, disc) = open_disc_set(disc_path)?;
+        eprintln!(
+            "[psx-app-desktop] Mounted disc `{}` ({} tracks, {} sectors, {:?})",
+            disc_path.display(),
+            disc.track_count(),
+            disc.total_sectors(),
+            disc.region()
+        );
+        sys.insert_disc(disc);
+        disc_set = Some(set);
+    }
+
+    if let Some(mc_path) = &cfg.memcard_path {
+        if mc_path.exists() {
+            let bytes = fs::read(mc_path)
+                .map_err(|e| format!("failed to read memcard `{}`: {e}", mc_path.display()))?;
+            if bytes.len() != MEMCARD_BYTES {
+                return Err(format!(
+                    "memcard `{}` must be {MEMCARD_BYTES} bytes (got {})",
+                    mc_path.display(),
+                    bytes.len()
+                ));
+            }
+            sys.load_memcard_image(0, &bytes)
+                .map_err(|e| format!("invalid memcard `{}`: {e}", mc_path.display()))?;
+        } else {
+            sys.insert_blank_memcard(0);
+            if let Some(parent) = mc_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed to create directory `{}`: {e}", parent.display())
+                })?;
+            }
+            fs::write(mc_path, sys.memcard(0).data())
+                .map_err(|e| format!("failed to create memcard `{}`: {e}", mc_path.display()))?;
+            eprintln!(
+                "[psx-app-desktop] Created blank formatted 128 KB Memory Card -> {}",
+                mc_path.display()
+            );
+        }
+    }
+
     if !cfg.exe_args.is_empty() {
         sys.set_exe_args(cfg.exe_args);
     }
@@ -664,8 +901,36 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         sys.set_sideload_exe(parsed);
     }
 
+    let savestate_path = cfg
+        .disc_path
+        .as_ref()
+        .or(cfg.exe_path.as_ref())
+        .map(|p| p.with_extension("psxstate"))
+        .unwrap_or_else(|| PathBuf::from("quick.psxstate"));
+
+    let audio = match AudioOutput::try_start() {
+        Ok(out) => {
+            eprintln!(
+                "[psx-app-desktop] Audio output started ({} Hz, lock-free rtrb + ±0.3% DRC Hermite)",
+                out.host_sample_rate
+            );
+            Some(out)
+        }
+        Err(e) => {
+            eprintln!("[psx-app-desktop] Audio unavailable (running silent): {e}");
+            None
+        }
+    };
+
     let event_loop = EventLoop::new().map_err(|e| format!("failed to create event loop: {e}"))?;
-    let mut app = DesktopApp::new(sys, cfg.show_tty);
+    let mut app = DesktopApp::new(
+        sys,
+        cfg.show_tty,
+        audio,
+        disc_set,
+        cfg.memcard_path,
+        savestate_path,
+    );
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("event loop error: {e}"))

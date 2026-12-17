@@ -1,16 +1,20 @@
-use crate::dma::DmaController;
+use crate::cdrom::{CdRom, CdRomSnapshot};
+use crate::disc::DiscSource;
+use crate::dma::{DmaController, DmaDevices};
 use crate::gpu::{DisplayInfo, GpuTimingEdges, VRAM_PIXELS};
+use crate::mdec::Mdec;
 use crate::scheduler::NTSC_CYCLES_PER_SCANLINE;
-use crate::sio0::{PadState, Sio0Pad};
+use crate::sio0::{ControllerKind, MemoryCard, PadState, RumbleState, Sio0Pad, Sio0Snapshot};
+use crate::spu::{Spu, SpuSnapshot};
 use crate::timers::Timers;
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 pub const RAM_BYTES: usize = 2 * 1024 * 1024;
 pub const SCRATCHPAD_BYTES: usize = 1024;
 pub const BIOS_BYTES: usize = 512 * 1024;
-pub const SPU_MMIO_BYTES: usize = 0x400;
 
 /// MIPS virtual memory segment classification.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -131,6 +135,18 @@ pub trait GpuBackend {
             *px = [0, 0, 0, 0xFF];
         }
     }
+
+    fn save_state_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        Ok(Vec::new())
+    }
+
+    fn load_state_bytes(&mut self, _bytes: &[u8]) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    fn vram_crc32(&self) -> u32 {
+        0
+    }
 }
 
 /// Minimal Phase 1 GPU stub reporting ready flags in `GPUSTAT` for lightweight CPU-only tests.
@@ -224,71 +240,14 @@ impl GpuBackend for NullGpu {
         }
         edges
     }
-}
 
-/// Phase 1 CD-ROM stub supporting index banking and basic status/FIFO queries for BIOS boot.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct CdRomStub {
-    index: u8,
-    irq_enable: u8,
-    irq_flags: u8,
-    resp_fifo: [u8; 16],
-    resp_len: u8,
-    resp_pos: u8,
-    param_fifo: [u8; 16],
-    param_len: u8,
-}
-
-impl CdRomStub {
-    fn status_byte(&self) -> u8 {
-        let mut st = self.index & 0x03;
-        if self.param_len == 0 {
-            st |= 1 << 3; // PRMEMPT
-        }
-        if self.param_len < 16 {
-            st |= 1 << 4; // PRMWRDY
-        }
-        if self.resp_pos < self.resp_len {
-            st |= 1 << 5; // RSLRRDY
-        }
-        st
+    fn save_state_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        postcard::to_allocvec(self).map_err(|_| "Failed to serialize NullGpu state")
     }
 
-    fn push_resp(&mut self, bytes: &[u8]) {
-        self.resp_len = 0;
-        self.resp_pos = 0;
-        for &b in bytes.iter().take(16) {
-            self.resp_fifo[self.resp_len as usize] = b;
-            self.resp_len += 1;
-        }
-    }
-
-    fn execute_command(&mut self, cmd: u8) -> bool {
-        let sub = if self.param_len > 0 {
-            self.param_fifo[0]
-        } else {
-            0
-        };
-        self.param_len = 0;
-
-        match cmd {
-            // Getstat (0x01) / Init (0x0A) / Demute (0x0C): report Shell Open / No Disc (0x10)
-            0x01 | 0x0A | 0x0C => {
-                self.push_resp(&[0x10]);
-                self.irq_flags = (self.irq_flags & !0x07) | 0x03; // INT3 Acknowledge
-            }
-            // Test (0x19) subfunction 0x20: CD-ROM BIOS version date
-            0x19 if sub == 0x20 => {
-                self.push_resp(&[0x97, 0x01, 0x10, 0xC2]);
-                self.irq_flags = (self.irq_flags & !0x07) | 0x03; // INT3
-            }
-            // ReadTOC / Seek / ReadN with no disc inserted -> INT5 Error (No Disc)
-            _ => {
-                self.push_resp(&[0x11, 0x80]);
-                self.irq_flags = (self.irq_flags & !0x07) | 0x05; // INT5 Error
-            }
-        }
-        (self.irq_flags & self.irq_enable & 0x1F) != 0
+    fn load_state_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        *self = postcard::from_bytes(bytes).map_err(|_| "Failed to deserialize NullGpu state")?;
+        Ok(())
     }
 }
 
@@ -300,12 +259,36 @@ fn alloc_boxed_bytes<const N: usize>() -> Box<[u8; N]> {
     }
 }
 
+/// Serializable snapshot of mutable Bus and peripheral hardware state (excluding BIOS & Disc).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BusSnapshot {
+    pub ram: Vec<u8>,
+    pub scratchpad: Vec<u8>,
+    pub memctrl: [u32; 9],
+    pub ram_size_reg: u32,
+    pub biu_config: u32,
+    pub i_stat: u16,
+    pub i_mask: u16,
+    pub dma: DmaController,
+    pub timers: Timers,
+    pub sio0: Sio0Snapshot,
+    pub sio1_regs: [u16; 8],
+    pub spu: SpuSnapshot,
+    pub cdrom: CdRomSnapshot,
+    pub mdec: Mdec,
+    pub post_code: u8,
+    pub last_open_bus: u32,
+    pub clock_cycle: u64,
+    pub sched_sync_pending: bool,
+    pub gpu_bytes: Vec<u8>,
+}
+
 /// Physical PS1 Memory & MMIO Bus.
 pub struct Bus<G: GpuBackend = NullGpu> {
     ram: Box<[u8; RAM_BYTES]>,
     scratchpad: [u8; SCRATCHPAD_BYTES],
     bios: Box<[u8; BIOS_BYTES]>,
-    spu_mmio: Box<[u8; SPU_MMIO_BYTES]>,
+    pub spu: Spu,
 
     /// `0x1F80_1000..=0x1F80_1020` Memory Control 1 & 2.
     memctrl: [u32; 9],
@@ -329,11 +312,11 @@ pub struct Bus<G: GpuBackend = NullGpu> {
     sio0: Sio0Pad,
     sio1_regs: [u16; 8],
 
-    /// CD-ROM stub (`0x1F80_1800..=0x1F80_1803`).
-    cdrom: CdRomStub,
+    /// 68HC05 CD-ROM controller (`0x1F80_1800..=0x1F80_1803`).
+    pub cdrom: CdRom,
 
-    /// MDEC stub status (`0x1F80_1824`).
-    mdec_status: u32,
+    /// Macroblock Decoder (`0x1F80_1820` `MDEC0`, `0x1F80_1824` `MDEC1`).
+    pub mdec: Mdec,
 
     /// Expansion 2 boot POST code (`0x1F80_2041`) & DUART debug byte capture.
     post_code: u8,
@@ -362,7 +345,7 @@ impl<G: GpuBackend> Bus<G> {
             ram: alloc_boxed_bytes::<RAM_BYTES>(),
             scratchpad: [0u8; SCRATCHPAD_BYTES],
             bios,
-            spu_mmio: alloc_boxed_bytes::<SPU_MMIO_BYTES>(),
+            spu: Spu::new(),
             memctrl: [
                 0x1F00_0000,
                 0x1F80_2000,
@@ -382,8 +365,8 @@ impl<G: GpuBackend> Bus<G> {
             timers: Timers::new(),
             sio0: Sio0Pad::new(),
             sio1_regs: [0; 8],
-            cdrom: CdRomStub::default(),
-            mdec_status: 0x8004_0000, // FIFO empty, not busy
+            cdrom: CdRom::new(),
+            mdec: Mdec::new(),
             post_code: 0,
             exp2_tty_buf: [0; 64],
             exp2_tty_len: 0,
@@ -457,6 +440,90 @@ impl<G: GpuBackend> Bus<G> {
         self.sio0.set_pad_state(pad);
     }
 
+    /// Sets typed Controller Port 1 or 2 (`port = 0 | 1`) button & analog stick state.
+    #[inline(always)]
+    pub fn set_port_pad_state(&mut self, port: usize, pad: PadState) {
+        self.sio0.set_port_pad_state(port, pad);
+    }
+
+    /// Sets controller type (`Disconnected` / `Digital` / `DualShock`) on Port 1 or 2.
+    #[inline(always)]
+    pub fn set_controller_kind(&mut self, port: usize, kind: ControllerKind) {
+        self.sio0.set_controller_kind(port, kind);
+    }
+
+    /// Reads current DualShock rumble motor intensities for Port 1 or 2.
+    #[inline(always)]
+    #[must_use]
+    pub const fn rumble_state(&self, port: usize) -> RumbleState {
+        self.sio0.rumble_state(port)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn memcard(&self, slot: usize) -> &MemoryCard {
+        self.sio0.memcard(slot)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn memcard_mut(&mut self, slot: usize) -> &mut MemoryCard {
+        self.sio0.memcard_mut(slot)
+    }
+
+    /// Captures a deterministic snapshot of all mutable Bus & peripheral state (excluding BIOS/Disc).
+    pub fn snapshot(&self) -> Result<BusSnapshot, &'static str> {
+        Ok(BusSnapshot {
+            ram: self.ram.as_slice().to_vec(),
+            scratchpad: self.scratchpad.to_vec(),
+            memctrl: self.memctrl,
+            ram_size_reg: self.ram_size_reg,
+            biu_config: self.biu_config,
+            i_stat: self.i_stat,
+            i_mask: self.i_mask,
+            dma: self.dma.clone(),
+            timers: self.timers.clone(),
+            sio0: self.sio0.snapshot(),
+            sio1_regs: self.sio1_regs,
+            spu: self.spu.snapshot(),
+            cdrom: self.cdrom.snapshot(),
+            mdec: self.mdec.clone(),
+            post_code: self.post_code,
+            last_open_bus: self.last_open_bus,
+            clock_cycle: self.clock_cycle,
+            sched_sync_pending: self.sched_sync_pending,
+            gpu_bytes: self.gpu.save_state_bytes()?,
+        })
+    }
+
+    /// Restores all mutable Bus & peripheral state from a snapshot (leaving loaded BIOS & Disc intact).
+    pub fn restore_snapshot(&mut self, snap: BusSnapshot) -> Result<(), &'static str> {
+        if snap.ram.len() != RAM_BYTES || snap.scratchpad.len() != SCRATCHPAD_BYTES {
+            return Err("Invalid Bus snapshot RAM or Scratchpad size");
+        }
+        self.gpu.load_state_bytes(&snap.gpu_bytes)?;
+        self.spu.restore_snapshot(snap.spu)?;
+        self.cdrom.restore_snapshot(snap.cdrom)?;
+        self.sio0.restore_snapshot(snap.sio0)?;
+        self.ram.copy_from_slice(&snap.ram);
+        self.scratchpad.copy_from_slice(&snap.scratchpad);
+        self.memctrl = snap.memctrl;
+        self.ram_size_reg = snap.ram_size_reg;
+        self.biu_config = snap.biu_config;
+        self.i_stat = snap.i_stat;
+        self.i_mask = snap.i_mask;
+        self.dma = snap.dma;
+        self.timers = snap.timers;
+        self.sio1_regs = snap.sio1_regs;
+        self.mdec = snap.mdec;
+        self.post_code = snap.post_code;
+        self.last_open_bus = snap.last_open_bus;
+        self.clock_cycle = snap.clock_cycle;
+        self.sched_sync_pending = snap.sched_sync_pending;
+        self.exp2_tty_len = 0;
+        Ok(())
+    }
+
     #[inline(always)]
     #[must_use]
     pub const fn has_sched_sync_pending(&self) -> bool {
@@ -493,6 +560,24 @@ impl<G: GpuBackend> Bus<G> {
     #[inline(always)]
     pub fn take_dma_resume_delay(&mut self) -> Option<u64> {
         self.dma.take_resume_delay()
+    }
+
+    /// Consumes a pending `DMA4` (`SPU`) completion delay (if active).
+    #[inline(always)]
+    pub fn take_spu_dma_delay(&mut self) -> Option<u64> {
+        self.dma.take_spu_dma_delay()
+    }
+
+    /// Completes a delayed `DMA4` (`SPU`) SyncMode 1 transfer and latches `IRQ3`/`IRQ9` if raised.
+    pub fn on_spu_dma_complete(&mut self, now_cycle: u64) {
+        self.clock_cycle = now_cycle;
+        self.spu.catch_up(now_cycle);
+        if self.dma.finish_spu_dma(&mut self.ram, &mut self.spu) {
+            self.latch_irq(3);
+        }
+        if self.spu.take_irq9() {
+            self.latch_irq(9);
+        }
     }
 
     /// Resumes one bounded slice of an active `DMA2` (`GPU`) linked-list transfer.
@@ -556,6 +641,58 @@ impl<G: GpuBackend> Bus<G> {
             self.latch_irq(4 + idx as u8);
         }
         self.timers.next_irq_delta(idx, dot_div, is_pal)
+    }
+
+    /// Catches the 44.1 kHz SPU up to `now_cycle` and latches `IRQ9` if triggered.
+    pub fn on_spu_catchup(&mut self, now_cycle: u64) {
+        self.clock_cycle = now_cycle;
+        self.spu.catch_up(now_cycle);
+        if self.spu.take_irq9() {
+            self.latch_irq(9);
+        }
+    }
+
+    /// Inserts a CD-ROM image prior to boot (closed lid, motor ready).
+    pub fn insert_disc_initial(&mut self, disc: Box<dyn DiscSource>) {
+        self.cdrom.insert_disc_initial(disc);
+    }
+
+    /// Opens the CD-ROM lid and ejects the current disc at runtime.
+    pub fn eject_disc(&mut self) {
+        self.cdrom.eject_disc();
+        self.sched_sync_pending = true;
+    }
+
+    /// Inserts a replacement disc at runtime (sets shell-open latch for game disc-swap detection).
+    pub fn insert_disc_swap(&mut self, disc: Box<dyn DiscSource>) {
+        self.cdrom.insert_disc_swap(disc);
+    }
+
+    /// Handles `EventKind::CdRomIrq` (68HC05 command Ack/Complete) and latches `IRQ2` if raised.
+    pub fn on_cdrom_cmd_event(&mut self, now_cycle: u64) {
+        self.clock_cycle = now_cycle;
+        self.cdrom.on_cmd_event();
+        if self.cdrom.take_irq2() {
+            self.latch_irq(2);
+        }
+        if self.cdrom.has_schedule_update() {
+            self.sched_sync_pending = true;
+        }
+    }
+
+    /// Handles `EventKind::CdRomSector` (sector read / XA-ADPCM / CD-DA tick), returning the
+    /// cycle delay until the next sector event (if still reading/playing).
+    pub fn on_cdrom_sector_event(&mut self, now_cycle: u64) -> Option<u64> {
+        self.clock_cycle = now_cycle;
+        self.spu.catch_up(now_cycle);
+        let next = self.cdrom.on_sector_event(&mut self.spu);
+        if self.cdrom.take_irq2() {
+            self.latch_irq(2);
+        }
+        if self.spu.take_irq9() {
+            self.latch_irq(9);
+        }
+        next
     }
 
     #[inline(always)]
@@ -931,22 +1068,8 @@ impl<G: GpuBackend> Bus<G> {
                 let half = self.read_mmio16(phys & !1);
                 ((half >> ((phys & 1) * 8)) & 0xFF) as u8
             }
-            // CD-ROM banked ports
-            0x1F80_1800 => self.cdrom.status_byte(),
-            0x1F80_1801 => {
-                if self.cdrom.resp_pos < self.cdrom.resp_len {
-                    let b = self.cdrom.resp_fifo[self.cdrom.resp_pos as usize];
-                    self.cdrom.resp_pos += 1;
-                    b
-                } else {
-                    0
-                }
-            }
-            0x1F80_1802 => 0,
-            0x1F80_1803 => match self.cdrom.index & 1 {
-                0 => self.cdrom.irq_enable | 0xE0,
-                _ => self.cdrom.irq_flags | 0xE0,
-            },
+            // CD-ROM banked ports (`0x1F80_1800..=0x1F80_1803`)
+            0x1F80_1800..=0x1F80_1803 => self.cdrom.read8(phys),
             _ => {
                 let word = self.read_mmio32(phys & !3);
                 ((word >> ((phys & 3) * 8)) & 0xFF) as u8
@@ -974,10 +1097,19 @@ impl<G: GpuBackend> Bus<G> {
             0x1F80_1074 => self.i_mask,
             // Root Counters (lazily advanced from master clock)
             0x1F80_1100..=0x1F80_112F => self.read_timer16(phys),
+            // CD-ROM DataFIFO 16-bit read (`0x1F80_1802`)
+            0x1F80_1802 => {
+                let lo = self.cdrom.read_data_byte();
+                let hi = self.cdrom.read_data_byte();
+                u16::from_le_bytes([lo, hi])
+            }
             // SPU registers (`0x1F80_1C00..=0x1F80_1FFF`)
             0x1F80_1C00..=0x1F80_1FFF => {
-                let off = (phys - 0x1F80_1C00) as usize;
-                u16::from_le_bytes([self.spu_mmio[off], self.spu_mmio[off + 1]])
+                self.spu.catch_up(self.clock_cycle);
+                if self.spu.take_irq9() {
+                    self.latch_irq(9);
+                }
+                self.spu.read16(phys)
             }
             _ => {
                 let word = self.read_mmio32(phys & !3);
@@ -1005,8 +1137,8 @@ impl<G: GpuBackend> Bus<G> {
             0x1F80_1100..=0x1F80_112F => self.read_timer16(phys) as u32,
             0x1F80_1810 => self.gpu.read_gpuread(),
             0x1F80_1814 => self.gpu.read_gpustat(),
-            0x1F80_1820 => 0,
-            0x1F80_1824 => self.mdec_status,
+            0x1F80_1820 => self.mdec.read_data(),
+            0x1F80_1824 => self.mdec.read_status(),
             0x1F80_1C00..=0x1F80_1FFF => {
                 let lo = self.read_mmio16(phys) as u32;
                 let hi = self.read_mmio16(phys + 2) as u32;
@@ -1027,29 +1159,13 @@ impl<G: GpuBackend> Bus<G> {
                     self.write_mmio16(phys, val as u16);
                 }
             }
-            0x1F80_1800 => self.cdrom.index = val & 0x03,
-            0x1F80_1801 => {
-                if (self.cdrom.index & 3) == 0 && self.cdrom.execute_command(val) {
+            0x1F80_1800..=0x1F80_1803 => {
+                self.cdrom.write8(phys, val);
+                if self.cdrom.take_irq2() {
                     self.latch_irq(2);
                 }
-            }
-            0x1F80_1802 => match self.cdrom.index & 3 {
-                0 => {
-                    if self.cdrom.param_len < 16 {
-                        self.cdrom.param_fifo[self.cdrom.param_len as usize] = val;
-                        self.cdrom.param_len += 1;
-                    }
-                }
-                1 => self.cdrom.irq_enable = val & 0x1F,
-                _ => {}
-            },
-            0x1F80_1803 => {
-                if (self.cdrom.index & 3) == 1 {
-                    // Write-1-to-acknowledge CD-ROM HINTSTS bits 0..4; bit 6 clears ParamFIFO
-                    self.cdrom.irq_flags &= !(val & 0x1F);
-                    if (val & 0x40) != 0 {
-                        self.cdrom.param_len = 0;
-                    }
+                if self.cdrom.has_schedule_update() {
+                    self.sched_sync_pending = true;
                 }
             }
             _ => {
@@ -1080,17 +1196,15 @@ impl<G: GpuBackend> Bus<G> {
             0x1F80_1070 => self.i_stat &= val,
             0x1F80_1074 => self.i_mask = val & 0x07FF,
             0x1F80_1100..=0x1F80_112F => self.write_timer16(phys, val),
-            // SPU registers
+            // SPU registers (`0x1F80_1C00..=0x1F80_1FFF`)
             0x1F80_1C00..=0x1F80_1FFF => {
-                let off = (phys - 0x1F80_1C00) as usize;
-                self.spu_mmio[off..off + 2].copy_from_slice(&val.to_le_bytes());
-                // Mirror SPUCNT (0x1F80_1DAA) low 6 mode bits into SPUSTAT (0x1F80_1DAE) so BIOS boot doesn't hang!
-                if phys == 0x1F80_1DAA {
-                    let stat_off = (0x1F80_1DAE - 0x1F80_1C00) as usize;
-                    let cur_stat =
-                        u16::from_le_bytes([self.spu_mmio[stat_off], self.spu_mmio[stat_off + 1]]);
-                    let next_stat = (cur_stat & !0x003F) | (val & 0x003F);
-                    self.spu_mmio[stat_off..stat_off + 2].copy_from_slice(&next_stat.to_le_bytes());
+                self.spu.catch_up(self.clock_cycle);
+                self.spu.write16(phys, val);
+                if self.spu.take_irq9() {
+                    self.latch_irq(9);
+                }
+                if self.spu.take_schedule_dirty() {
+                    self.sched_sync_pending = true;
                 }
             }
             _ => {
@@ -1117,20 +1231,59 @@ impl<G: GpuBackend> Bus<G> {
             0x1F80_1074 => self.i_mask = (val as u16) & 0x07FF,
             0x1F80_1080..=0x1F80_10EF => {
                 let ch = ((phys - 0x1F80_1080) >> 4) as usize;
-                let res =
-                    self.dma
-                        .write_channel(ch, (phys >> 2) & 3, val, &mut self.ram, &mut self.gpu);
+                if ch == 4 {
+                    self.spu.catch_up(self.clock_cycle);
+                }
+                let mut dev = DmaDevices {
+                    ram: &mut self.ram,
+                    gpu: &mut self.gpu,
+                    spu: &mut self.spu,
+                    cdrom: &mut self.cdrom,
+                    mdec: &mut self.mdec,
+                };
+                let res = self.dma.write_channel(ch, (phys >> 2) & 3, val, &mut dev);
                 if res.irq3_pulse {
                     self.latch_irq(3);
                 }
-                if res.resume_delay_cycles.is_some() {
+                if res.resume_delay_cycles.is_some()
+                    || res.spu_dma_delay_cycles.is_some()
+                    || (ch == 0 && self.mdec.read_status() & (1 << 29) != 0)
+                {
                     self.sched_sync_pending = true;
                 }
                 if self.gpu.take_irq_request() {
                     self.latch_irq(1);
                 }
+                if self.spu.take_irq9() {
+                    self.latch_irq(9);
+                }
             }
-            0x1F80_10F0 => self.dma.write_dpcr(val),
+            0x1F80_10F0 => {
+                self.spu.catch_up(self.clock_cycle);
+                let mut dev = DmaDevices {
+                    ram: &mut self.ram,
+                    gpu: &mut self.gpu,
+                    spu: &mut self.spu,
+                    cdrom: &mut self.cdrom,
+                    mdec: &mut self.mdec,
+                };
+                let res = self.dma.write_dpcr(val, &mut dev);
+                if res.irq3_pulse {
+                    self.latch_irq(3);
+                }
+                if res.resume_delay_cycles.is_some()
+                    || res.spu_dma_delay_cycles.is_some()
+                    || (self.mdec.read_status() & (1 << 29)) != 0
+                {
+                    self.sched_sync_pending = true;
+                }
+                if self.gpu.take_irq_request() {
+                    self.latch_irq(1);
+                }
+                if self.spu.take_irq9() {
+                    self.latch_irq(9);
+                }
+            }
             0x1F80_10F4 => {
                 if self.dma.write_dicr(val) {
                     self.latch_irq(3);
@@ -1144,11 +1297,20 @@ impl<G: GpuBackend> Bus<G> {
                 }
             }
             0x1F80_1814 => self.gpu.write_gp1(val),
-            0x1F80_1820 => {}
+            0x1F80_1820 => {
+                self.mdec.write_command_or_param(val);
+                if self.dma.pump_mdec_out(&mut self.ram, &mut self.mdec) {
+                    self.latch_irq(3);
+                }
+                if (self.mdec.read_status() & (1 << 29)) != 0 {
+                    self.sched_sync_pending = true;
+                }
+            }
             0x1F80_1824 => {
                 if (val & 0x8000_0000) != 0 {
-                    self.mdec_status = 0x8004_0000;
+                    self.dma.cancel_mdec_out();
                 }
+                self.mdec.write_control(val);
             }
             0x1F80_1C00..=0x1F80_1FFF => {
                 self.write_mmio16(phys, val as u16);
